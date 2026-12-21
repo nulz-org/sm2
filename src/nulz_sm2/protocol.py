@@ -30,7 +30,7 @@ DEFAULT_USB_CHUNK_SIZE = 64
 
 # CAN wire ID flags
 CAN_ID_EXT_FLAG = 0x80000000
-CAN_ID_RTR_FLAG = 0x20000000
+CAN_ID_SW_CAN_HV_FLAG = 0x20000000  # J2534 SW_CAN_HV_TX (TxFlags bit 10)
 CAN_ID_SFF_MASK = 0x000007FF
 CAN_ID_EFF_MASK = 0x1FFFFFFF
 
@@ -93,22 +93,22 @@ class DeviceHardwareType(IntEnum):
 
 
 class CanFrameFlags(IntFlag):
-    """Frame flags byte in ``0x1C`` CAN shuttle records."""
+    """Frame flags byte in ``0x1C`` CAN shuttle records and periodic TX slots."""
 
     NONE = 0x00
     ISO15765_EXT_ADDR = 0x02
-    FD_ESI = 0x20
+    FD_BRS = 0x20
     FD_FORMAT = 0x40
-    FD_BRS = 0x80
+    FD_ESI = 0x80  # RX-only Error State Indicator
 
 
 class SuartWordFlag(IntFlag):
     """Bit masks for 16-bit SUART words in ``0x1D`` shuttle packets."""
 
     LINE_STATUS = 0x0800
-    BREAK_OR_ECHO = 0x1000
+    INTER_MSG_GAP = 0x1000  # P1_MAX inter-message timeout (end of K-Line frame)
     FRAMING_ERROR = 0x2000
-    INTER_MSG_GAP = 0x4000
+    RX_BREAK = 0x4000  # K-Line BREAK condition (J2534 RxStatus 0x0004)
     DATA_BYTE = 0x8000
 
 
@@ -347,7 +347,7 @@ def encode_wire_can_id(
     arbitration_id: int,
     *,
     is_extended_id: bool = False,
-    is_remote_frame: bool = False,
+    sw_can_hv_tx: bool = False,
 ) -> int:
     """Encode a CAN ID to the SM2 32-bit wire format."""
     if is_extended_id:
@@ -358,17 +358,17 @@ def encode_wire_can_id(
         if not (0 <= arbitration_id <= CAN_ID_SFF_MASK):
             raise Sm2InvalidParameterError(f"11-bit CAN ID out of range: 0x{arbitration_id:X}")
         wire = arbitration_id & CAN_ID_SFF_MASK
-    if is_remote_frame:
-        wire |= CAN_ID_RTR_FLAG
+    if sw_can_hv_tx:
+        wire |= CAN_ID_SW_CAN_HV_FLAG
     return wire
 
 
 def decode_wire_can_id(wire_id: int) -> tuple[int, bool, bool]:
-    """Decode an SM2 wire CAN ID into ``(arbitration_id, is_extended_id, is_remote_frame)``."""
+    """Decode an SM2 wire CAN ID into ``(arbitration_id, is_extended_id, sw_can_hv_tx)``."""
     is_ext = bool(wire_id & CAN_ID_EXT_FLAG)
-    is_rtr = bool(wire_id & CAN_ID_RTR_FLAG)
+    sw_can_hv = bool(wire_id & CAN_ID_SW_CAN_HV_FLAG)
     arb_id = wire_id & (CAN_ID_EFF_MASK if is_ext else CAN_ID_SFF_MASK)
-    return arb_id, is_ext, is_rtr
+    return arb_id, is_ext, sw_can_hv
 
 
 def can_frame_block_count(data_len: int) -> int:
@@ -383,7 +383,7 @@ class Sm2CanFrame:
     arbitration_id: int
     data: bytes
     is_extended_id: bool = False
-    is_remote_frame: bool = False
+    sw_can_hv_tx: bool = False
     is_fd: bool = False
     bitrate_switch: bool = False
     error_state_indicator: bool = False
@@ -413,7 +413,7 @@ class Sm2CanFrame:
         encode_wire_can_id(
             self.arbitration_id,
             is_extended_id=self.is_extended_id,
-            is_remote_frame=self.is_remote_frame,
+            sw_can_hv_tx=self.sw_can_hv_tx,
         )
 
 
@@ -430,7 +430,7 @@ def encode_can_frame_record(frame: Sm2CanFrame, *, include_bus_idx: bool = False
     wire_id = encode_wire_can_id(
         frame.arbitration_id,
         is_extended_id=frame.is_extended_id,
-        is_remote_frame=frame.is_remote_frame,
+        sw_can_hv_tx=frame.sw_can_hv_tx,
     )
     pad_len = record_len - 8 - dlc
     return struct.pack("<II", word0, wire_id) + data + (b"\x00" * pad_len)
@@ -461,13 +461,13 @@ def decode_can_frame_records(
             )
         if dlc > record_len - 8:
             raise Sm2ProtocolError(f"invalid CAN shuttle dlc {dlc}")
-        arb_id, is_ext, is_rtr = decode_wire_can_id(int(wire_id))
+        arb_id, is_ext, sw_can_hv = decode_wire_can_id(int(wire_id))
         frames.append(
             Sm2CanFrame(
                 arbitration_id=arb_id,
                 data=bytes(buf[pos + 8 : pos + 8 + dlc]),
                 is_extended_id=is_ext,
-                is_remote_frame=is_rtr,
+                sw_can_hv_tx=sw_can_hv,
                 is_fd=bool(flags & CanFrameFlags.FD_FORMAT),
                 bitrate_switch=bool(flags & CanFrameFlags.FD_BRS),
                 error_state_indicator=bool(flags & CanFrameFlags.FD_ESI),

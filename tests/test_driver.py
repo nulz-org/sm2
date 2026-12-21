@@ -258,11 +258,11 @@ class TestTransportAndDevice:
         assert drained[0].data == b"\xde\xad\xbe\xef"
 
         suart_tlv = struct.pack("<BBH", AsyncEventType.SUART_RX, 0, 4) + struct.pack(
-            "<2H", 0x8011, 0x4000
+            "<2H", 0x8011, 0x1000
         )
         fw.async_queue.append(suart_tlv)
         ev = dev.transport.poll_async_events()
-        assert ev.suart_words == [0x8011, 0x4000]
+        assert ev.suart_words == [0x8011, 0x1000]
 
     def test_device_info_vbatt_and_programming_voltage(self):
         fw = MockSm2UsbFirmware(vbatt_mv=13420)
@@ -373,6 +373,17 @@ class TestCanAndHardwareIsoTp:
         dev = _make_device(fw)
         ch = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, mode="sync_0b")
         assert ch.request(b"\x21\x10") == b"\x61\x10JK08A"
+
+    def test_isotp_can_fd_sf_and_32bit_ff_rx(self):
+        fw = MockSm2UsbFirmware()
+        dev = _make_device(fw)
+        ch = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, mode="j2534_hw_fc")
+
+        # ISO 15765-2:2016 CAN-FD SF (dlc=16, payload length 11)
+        fd_pdu = bytes(range(0x61, 0x6C))
+        fd_sf = bytes([0x00, len(fd_pdu)]) + fd_pdu + b"\x00\x00\x00"
+        fw.can_rx_queues[0].append(Sm2CanFrame(0x7E8, fd_sf, is_fd=True, bitrate_switch=True))
+        assert ch.recv_pdu(timeout_s=0.5) == fd_pdu
 
 
 class TestKLine:

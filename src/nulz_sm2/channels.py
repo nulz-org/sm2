@@ -197,13 +197,36 @@ class Sm2IsoTpChannel:
             if rx:
                 self._rx_queue.extend(rx)
 
+    def _decode_sf(self, frame_len: int, data: bytes, raw_frame: bytes) -> bytes:
+        if frame_len > 8:
+            if (data[0] & 0x0F) != 0 or len(data) < 2:
+                raise Sm2ProtocolError(f"invalid CAN-FD ISO-TP SF header in {raw_frame.hex()}")
+            sf_len = data[1]
+            if sf_len == 0 or sf_len > len(data) - 2:
+                raise Sm2ProtocolError(
+                    f"invalid CAN-FD ISO-TP SF length {sf_len} in frame {raw_frame.hex()}"
+                )
+            return data[2 : 2 + sf_len]
+        sf_len = data[0] & 0x0F
+        if sf_len == 0 or sf_len > len(data) - 1:
+            raise Sm2ProtocolError(f"invalid ISO-TP SF length {sf_len} in frame {raw_frame.hex()}")
+        return data[1 : 1 + sf_len]
+
     def _recv_multiframe(self, first_data: bytes, ea_off: int) -> bytes:
         if len(first_data) < 2:
             raise Sm2ProtocolError("truncated ISO-TP FF frame")
         total_len = ((first_data[0] & 0x0F) << 8) | first_data[1]
-        if total_len < (7 - ea_off) or total_len > 0x0FFF:
-            raise Sm2ProtocolError(f"invalid ISO-TP FF length {total_len}")
-        buf = bytearray(first_data[2:])
+        if total_len == 0:
+            if len(first_data) < 6:
+                raise Sm2ProtocolError("truncated ISO-TP 32-bit FF frame")
+            total_len = int.from_bytes(first_data[2:6], "big")
+            if total_len < 0x1000:
+                raise Sm2ProtocolError(f"invalid ISO-TP 32-bit FF length {total_len}")
+            buf = bytearray(first_data[6:])
+        else:
+            if total_len < (7 - ea_off) or total_len > 0x0FFF:
+                raise Sm2ProtocolError(f"invalid ISO-TP FF length {total_len}")
+            buf = bytearray(first_data[2:])
         expected_sn = 1
         while len(buf) < total_len:
             cf = self._next_rx_frame(self._clock() + self.n_cr_timeout_s)
@@ -241,12 +264,7 @@ class Sm2IsoTpChannel:
                 continue
             pci = (data[0] >> 4) & 0x0F
             if pci == 0x0:
-                sf_len = data[0] & 0x0F
-                if sf_len == 0 or sf_len > len(data) - 1:
-                    raise Sm2ProtocolError(
-                        f"invalid ISO-TP SF length {sf_len} in frame {frame.data.hex()}"
-                    )
-                return data[1 : 1 + sf_len]
+                return self._decode_sf(len(frame.data), data, frame.data)
             if pci == 0x1:
                 return self._recv_multiframe(data, ea_off)
 
@@ -389,7 +407,7 @@ class Sm2KLineChannel:
         self._ingest_words(rx_words)
 
     def recv(self, *, timeout_s: float = 1.0, poll_interval_s: float = 0.005) -> bytes:
-        """Receive one complete K-Line message delimited by ``P1_MAX`` (``0x4000`` gap word)."""
+        """Receive one complete K-Line message delimited by ``P1_MAX`` (``0x1000`` gap word)."""
         deadline = self._clock() + max(0.0, float(timeout_s))
         while True:
             if self._rx_messages:
