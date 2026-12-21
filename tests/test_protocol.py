@@ -267,6 +267,13 @@ class TestConfigPackets0x50To0x52:
         pwm_flg, pwm_pin, period, ontime, _ = struct.unpack_from("<BBIII", p50, 0x59)
         assert (pwm_flg, pwm_pin, period, ontime) == (1, 8, 1_000_000, 500_000)
 
+        # Ground and VBATT pins (4, 5, 16) must be rejected for K-Line
+        for bad_pin in (4, 5, 16):
+            with pytest.raises(Sm2InvalidParameterError):
+                SuartConfig(enabled=True, tx_pin=bad_pin, rx_pin=bad_pin, l_pin=0).encode()
+            with pytest.raises(Sm2InvalidParameterError):
+                SuartConfig(enabled=True, tx_pin=7, rx_pin=7, l_pin=bad_pin).encode()
+
 
 class TestCanShuttleAndAsyncEvents:
     def test_classic_and_fd_can_frame_block_alignment(self):
@@ -337,6 +344,11 @@ class TestCanShuttleAndAsyncEvents:
         cfg = AdapterConfig(global_flags=int(GlobalFlags.CAN_6_14_TERMINATION))
         p50, _, _ = encode_config_packets(cfg)
         assert p50[0x01] == int(GlobalFlags.CAN_6_14_TERMINATION) == 0x04
+
+        # Corrupted DLC > 64 must be rejected
+        bad_dlc_rec = struct.pack("<II8s", 65, 0x123, b"\x00" * 8)
+        with pytest.raises(Sm2ProtocolError, match="invalid CAN shuttle dlc"):
+            decode_can_frame_records(bad_dlc_rec)
 
     def test_can_shuttle_response_and_async_0xfe_tlv(self):
         fifo = FifoStatus(can0_tx_free=64, can0_rx_queued=1, suart_rx_queued=3)

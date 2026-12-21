@@ -157,14 +157,21 @@ class Sm2IsoTpChannel:
             ev == CanStatusEventType.ISOTP_TX_ERROR
             and frame.arbitration_id == self.tx_id
             and frame.is_extended_id == self.is_extended_id
+            and (
+                self.ext_addr is None
+                or (bool(frame.data) and frame.data[0] == (self.ext_addr[1] & 0xFF))
+            )
         ):
             raise Sm2ProtocolError(
                 f"adapter reported ISO-TP TX abort/N_Bs error on 0x{self.tx_id:X}"
             )
-        if ev == CanStatusEventType.ISOTP_RX_ERROR and (
-            frame.arbitration_id == self.rx_id
-            or (self.ext_addr is not None and frame.data and frame.data[0] == self.ext_addr[0])
-        ):
+        rx_id_matches = (
+            frame.arbitration_id == self.rx_id and frame.is_extended_id == self.is_extended_id
+        ) or (frame.arbitration_id == 0 and not frame.is_extended_id)
+        rx_ea_matches = self.ext_addr is None or (
+            bool(frame.data) and frame.data[0] == (self.ext_addr[0] & 0xFF)
+        )
+        if ev == CanStatusEventType.ISOTP_RX_ERROR and rx_id_matches and rx_ea_matches:
             raise Sm2TimeoutError(
                 f"adapter reported ISO-TP RX abort/N_Cr error on 0x{self.rx_id:X}"
             )
@@ -276,8 +283,10 @@ class Sm2IsoTpChannel:
             raise Sm2ProtocolError(f"invalid ISO-TP SF length {sf_len} in frame {raw_frame.hex()}")
         return data[1 : 1 + sf_len]
 
-    def _recv_multiframe(self, first_data: bytes, ea_off: int) -> bytes:
-        if len(first_data) < 2:
+    def _parse_ff_header(self, first_frame: Sm2CanFrame, ea_off: int) -> tuple[int, bytearray]:
+        frame_len = len(first_frame.data)
+        first_data = first_frame.data[ea_off:]
+        if frame_len < 8 or len(first_data) < 2:
             raise Sm2ProtocolError("truncated ISO-TP FF frame")
         total_len = ((first_data[0] & 0x0F) << 8) | first_data[1]
         if total_len == 0:
@@ -286,11 +295,14 @@ class Sm2IsoTpChannel:
             total_len = int.from_bytes(first_data[2:6], "big")
             if total_len < 0x1000:
                 raise Sm2ProtocolError(f"invalid ISO-TP 32-bit FF length {total_len}")
-            buf = bytearray(first_data[6:])
-        else:
-            if total_len < (7 - ea_off) or total_len > 0x0FFF:
-                raise Sm2ProtocolError(f"invalid ISO-TP FF length {total_len}")
-            buf = bytearray(first_data[2:])
+            return total_len, bytearray(first_data[6:])
+        min_ff = (8 - ea_off) if frame_len <= 8 else (frame_len - ea_off - 1)
+        if total_len < min_ff or total_len > 0x0FFF:
+            raise Sm2ProtocolError(f"invalid ISO-TP FF length {total_len}")
+        return total_len, bytearray(first_data[2:])
+
+    def _recv_multiframe(self, first_frame: Sm2CanFrame, ea_off: int) -> bytes | None:
+        total_len, buf = self._parse_ff_header(first_frame, ea_off)
         expected_sn = 1
         while len(buf) < total_len:
             cf = self._next_rx_frame(self._clock() + self.n_cr_timeout_s)
@@ -300,7 +312,14 @@ class Sm2IsoTpChannel:
                     f"(expected SN={expected_sn})"
                 )
             cf_data = cf.data[ea_off:]
-            if not cf_data or ((cf_data[0] >> 4) & 0x0F) != 0x2:
+            if not cf_data:
+                continue
+            cf_pci = (cf_data[0] >> 4) & 0x0F
+            if cf_pci in (0x0, 0x1):
+                # ISO 15765-2 Table 20: unexpected SF/FF aborts current RX and starts a new PDU
+                self._rx_queue.appendleft(cf)
+                return None
+            if cf_pci != 0x2:
                 continue
             sn = cf_data[0] & 0x0F
             if sn != expected_sn:
@@ -330,7 +349,9 @@ class Sm2IsoTpChannel:
             if pci == 0x0:
                 return self._decode_sf(len(frame.data), data, frame.data)
             if pci == 0x1:
-                return self._recv_multiframe(data, ea_off)
+                reassembled = self._recv_multiframe(frame, ea_off)
+                if reassembled is not None:
+                    return reassembled
 
     def request(self, pdu: bytes, *, timeout_s: float = 2.0) -> bytes:
         """Send one diagnostic request PDU and wait for the final response (handling NRC 0x78)."""

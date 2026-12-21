@@ -25,6 +25,7 @@ from usb.backend import libusb1
 from nulz_sm2.errors import (
     Sm2DisconnectedError,
     Sm2Error,
+    Sm2InvalidParameterError,
     Sm2ProtocolError,
     Sm2TimeoutError,
     raise_for_status,
@@ -206,6 +207,16 @@ def _discover_bulk_endpoints(usb_dev: PyUsbDevice) -> tuple[int, int, int, int]:
     )
 
 
+def _read_usb_serial(dev: PyUsbDevice) -> str | None:
+    if not getattr(dev, "iSerialNumber", 0):
+        return None
+    try:
+        raw = usb.util.get_string(dev, dev.iSerialNumber)
+    except (usb.core.USBError, OSError, ValueError, NotImplementedError):
+        return None
+    return str(raw) if raw else None
+
+
 def _select_usb_device(
     devices: Sequence[PyUsbDevice],
     *,
@@ -214,17 +225,15 @@ def _select_usb_device(
     bus: int | None,
     address: int | None,
 ) -> PyUsbDevice:
+    if (bus is None) != (address is None):
+        raise Sm2InvalidParameterError("bus and address must both be specified together")
     if bus is not None and address is not None:
         for dev in devices:
             if getattr(dev, "bus", None) == bus and getattr(dev, "address", None) == address:
                 return dev
     elif serial is not None:
         for dev in devices:
-            try:
-                dev_ser = usb.util.get_string(dev, dev.iSerialNumber)
-            except (usb.core.USBError, OSError, ValueError, NotImplementedError):
-                dev_ser = None
-            if dev_ser == serial:
+            if _read_usb_serial(dev) == serial:
                 return dev
     elif 0 <= index < len(devices):
         return devices[index]
@@ -372,9 +381,18 @@ class Sm2UsbTransport:
             raise Sm2Error(f"SM2 USB bulk IN failed: {exc}") from exc
         return bytes(raw)
 
-    def _read_packet(self, *, timeout_ms: int) -> tuple[int, bytes]:
+    def _remaining_timeout_ms(self, deadline: float, context: str) -> int:
+        rem_s = deadline - self._clock()
+        if rem_s <= 0.0:
+            raise Sm2TimeoutError(context)
+        return max(1, int(rem_s * 1000))
+
+    def _read_packet(self, *, deadline: float) -> tuple[int, bytes]:
         """Read one framed packet using SM2's header-chunked bulk IN protocol (``FUN_10007600``)."""
-        first = self._read_raw_chunk(self.chunk_size, timeout_ms=timeout_ms)
+        first = self._read_raw_chunk(
+            self.chunk_size,
+            timeout_ms=self._remaining_timeout_ms(deadline, "SM2 USB packet read timed out"),
+        )
         if len(first) < HEADER_SIZE:
             raise Sm2ProtocolError(f"short SM2 USB reply chunk: {len(first)} bytes")
         status, payload_len = decode_packet_header(first[:HEADER_SIZE])
@@ -388,7 +406,12 @@ class Sm2UsbTransport:
             # Round Bulk IN reads up to a multiple of wMaxPacketSize to avoid
             # LIBUSB_ERROR_OVERFLOW on macOS/Linux if the device sends a full packet.
             aligned = ((remaining + self.chunk_size - 1) // self.chunk_size) * self.chunk_size
-            chunk = self._read_raw_chunk(aligned, timeout_ms=timeout_ms)
+            chunk = self._read_raw_chunk(
+                aligned,
+                timeout_ms=self._remaining_timeout_ms(
+                    deadline, f"SM2 USB packet continuation timed out ({remaining} bytes left)"
+                ),
+            )
             if not chunk:
                 raise Sm2ProtocolError(
                     f"unexpected zero-length USB read while expecting {remaining} remaining bytes"
@@ -419,13 +442,18 @@ class Sm2UsbTransport:
         if op in (Opcode.ASYNC_CONTINUE, Opcode.ASYNC_EVENT):
             raise ValueError(f"reserved opcode 0x{op:02X} cannot be sent directly")
 
-        timeout_ms = max(1, int(timeout_s * 1000))
         req_frame = encode_packet(op, payload)
 
         with self._lock:
-            self._write_raw(req_frame, timeout_ms=timeout_ms)
+            deadline = self._clock() + max(0.001, float(timeout_s))
+            self._write_raw(
+                req_frame,
+                timeout_ms=self._remaining_timeout_ms(
+                    deadline, f"SM2 opcode 0x{op:02X} write timed out"
+                ),
+            )
             while True:
-                status, resp_payload = self._read_packet(timeout_ms=timeout_ms)
+                status, resp_payload = self._read_packet(deadline=deadline)
                 if op == Opcode.ASYNC_POLL:
                     if status != Opcode.ASYNC_EVENT:
                         raise Sm2ProtocolError(
@@ -434,7 +462,12 @@ class Sm2UsbTransport:
                     if not resp_payload:
                         return b""
                     self._ingest_async_payload(resp_payload)
-                    self._write_raw(encode_packet(Opcode.ASYNC_POLL, b""), timeout_ms=timeout_ms)
+                    self._write_raw(
+                        encode_packet(Opcode.ASYNC_POLL, b""),
+                        timeout_ms=self._remaining_timeout_ms(
+                            deadline, "SM2 0xFD async poll timed out"
+                        ),
+                    )
                     continue
 
                 if status == Opcode.ASYNC_EVENT:
@@ -442,7 +475,10 @@ class Sm2UsbTransport:
                         self._ingest_async_payload(resp_payload)
                     if self._send_async_continue:
                         self._write_raw(
-                            encode_packet(Opcode.ASYNC_CONTINUE, b""), timeout_ms=timeout_ms
+                            encode_packet(Opcode.ASYNC_CONTINUE, b""),
+                            timeout_ms=self._remaining_timeout_ms(
+                                deadline, f"SM2 opcode 0x{op:02X} async continue timed out"
+                            ),
                         )
                     continue
 
@@ -452,11 +488,16 @@ class Sm2UsbTransport:
     def poll_async_events(self, *, timeout_s: float = 0.5) -> AsyncEvents:
         """Drain queued async events from the adapter using ``0xFD``."""
         merged = AsyncEvents()
-        timeout_ms = max(1, int(timeout_s * 1000))
         with self._lock:
+            deadline = self._clock() + max(0.001, float(timeout_s))
             while True:
-                self._write_raw(encode_packet(Opcode.ASYNC_POLL, b""), timeout_ms=timeout_ms)
-                status, resp_payload = self._read_packet(timeout_ms=timeout_ms)
+                self._write_raw(
+                    encode_packet(Opcode.ASYNC_POLL, b""),
+                    timeout_ms=self._remaining_timeout_ms(
+                        deadline, "SM2 0xFD async poll timed out"
+                    ),
+                )
+                status, resp_payload = self._read_packet(deadline=deadline)
                 if status != Opcode.ASYNC_EVENT:
                     raise Sm2ProtocolError(
                         f"expected 0xFE reply to 0xFD poll, got status 0x{status:02X}"

@@ -327,12 +327,13 @@ class SuartConfig:
                 raise Sm2InvalidParameterError("SUART pins must be 0 for flags mode bits 2 or 4")
             return
         if (
-            not (1 <= self.tx_pin <= 16)
-            or not (1 <= self.rx_pin <= 16)
-            or not (0 <= self.l_pin <= 16)
+            self.tx_pin not in KLINE_ALLOWED_PINS
+            or self.rx_pin not in KLINE_ALLOWED_PINS
+            or (self.l_pin != 0 and self.l_pin not in KLINE_ALLOWED_PINS)
         ):
             raise Sm2InvalidParameterError(
-                f"invalid SUART pins tx={self.tx_pin} rx={self.rx_pin} l={self.l_pin}"
+                f"invalid SUART pins tx={self.tx_pin} rx={self.rx_pin} l={self.l_pin} "
+                f"(allowed: {sorted(KLINE_ALLOWED_PINS)})"
             )
 
     def encode(self) -> bytes:

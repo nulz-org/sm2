@@ -11,7 +11,7 @@ import pytest
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-from nulz_sm2.can_bus import Sm2CanBus
+from nulz_sm2.can_bus import Sm2CanBus, _convert_can_filters
 from nulz_sm2.cli import main as cli_main
 from nulz_sm2.config import (
     SHORT_TO_GROUND,
@@ -49,7 +49,7 @@ from nulz_sm2.protocol import (
     encode_fifo_status,
     encode_packet,
 )
-from nulz_sm2.transport import DEFAULT_EP_OUT, Sm2UsbTransport
+from nulz_sm2.transport import DEFAULT_EP_OUT, Sm2UsbTransport, _select_usb_device
 
 
 class MockSm2UsbFirmware:
@@ -316,6 +316,46 @@ class TestTransportAndDevice:
                 dev.set_programming_voltage(pin=7, voltage_mv=12000)
         assert fw.vgnd_pin_mask == 0
 
+    def test_transport_deadline_on_async_flood_and_partial_bus_address_rejected(self):
+        fw = MockSm2UsbFirmware()
+        t = [0.0]
+
+        def _clock() -> float:
+            t[0] += 0.1
+            return t[0]
+
+        transport = Sm2UsbTransport(fw, clock=_clock, sleep=lambda _s: None)
+        # Queue more 0xFE packets than fit within timeout_s=0.25 -> must raise Sm2TimeoutError
+        rec = encode_can_frame_record(Sm2CanFrame(0x123, b"\x01"), include_bus_idx=True)
+        tlv = struct.pack("<BBH", AsyncEventType.CAN_RX, 0, len(rec)) + rec
+        for _ in range(10):
+            fw.async_queue.append(tlv)
+        with pytest.raises(Sm2TimeoutError):
+            transport.transact(Opcode.READ_VOLTAGES, timeout_s=0.25)
+
+        with pytest.raises(Sm2InvalidParameterError, match="bus and address"):
+            _select_usb_device([], index=0, serial=None, bus=1, address=None)
+        with pytest.raises(Sm2InvalidParameterError, match="bus and address"):
+            _select_usb_device([], index=0, serial=None, bus=None, address=5)
+
+    def test_can_shuttle_preserves_async_rx_on_error(self):
+        fw = MockSm2UsbFirmware()
+        dev = _make_device(fw)
+        rec = encode_can_frame_record(
+            Sm2CanFrame(0x456, b"\xaa\xbb", bus_idx=0), include_bus_idx=True
+        )
+        fw.async_queue.append(struct.pack("<BBH", AsyncEventType.CAN_RX, 0, len(rec)) + rec)
+        dev.read_vbatt()  # ingests 0xFE into transport async queue
+
+        fw.drop_next_writes = 1
+        with pytest.raises(Sm2TimeoutError):
+            dev.can_shuttle(0, (), timeout_s=0.1)
+
+        # Buffered frame must still be delivered on the next successful shuttle
+        _st, frames = dev.can_shuttle(0, (), timeout_s=0.5)
+        assert len(frames) == 1
+        assert frames[0].arbitration_id == 0x456
+
 
 class TestCanAndHardwareIsoTp:
     def test_can_bus_multiplexer_and_python_can_api(self):
@@ -445,6 +485,99 @@ class TestCanAndHardwareIsoTp:
         dev.set_can_termination(enabled=False)
         assert not (fw.last_config_50[0x01] & GlobalFlags.CAN_6_14_TERMINATION)
         bus.shutdown()
+
+    def test_can_bus_single_init_filter_semantics_own_messages_and_cleanup(self, monkeypatch):
+        # Filter without "extended" matches both 11-bit and 29-bit, and pattern is masked
+        hw_filters, hw_filtered = _convert_can_filters([{"can_id": 0x7E8, "can_mask": 0x7F0}])
+        assert hw_filtered
+        assert hw_filters is not None
+        assert len(hw_filters) == 2
+        assert (hw_filters[0].is_extended_id, hw_filters[0].pattern_id) == (False, 0x7E0)
+        assert (hw_filters[1].is_extended_id, hw_filters[1].pattern_id) == (True, 0x7E0)
+
+        # >64 filters falls back to software filtering
+        many = [{"can_id": i, "can_mask": 0x7FF, "extended": False} for i in range(65)]
+        assert _convert_can_filters(many) == (None, False)
+
+        # Opening Sm2CanBus commits config exactly once (even when python-can BusABC is active)
+        fw = MockSm2UsbFirmware()
+        dev = _make_device(fw)
+        before_cfg = fw.seen_opcodes.count(Opcode.SET_CONFIG_0)
+        bus = Sm2CanBus(
+            channel=0,
+            bitrate=500_000,
+            pins=(6, 14),
+            receive_own_messages=True,
+            device=dev,
+            wall_clock=lambda: 1234.5,
+        )
+        assert fw.seen_opcodes.count(Opcode.SET_CONFIG_0) == before_cfg + 1
+
+        bus.send(Sm2CanFrame(arbitration_id=0x111, data=b"\x01\x02"))
+        own = bus.recv(timeout=0.1)
+        assert own is not None
+        assert own.arbitration_id == 0x111
+        if isinstance(own, Sm2CanFrame):
+            assert own.timestamp_s == pytest.approx(1234.5)
+        else:
+            assert not getattr(own, "is_rx", True)
+            assert getattr(own, "timestamp", 0.0) == pytest.approx(1234.5)
+        bus.shutdown()
+
+        # If Sm2CanBus opens a device itself and configure_can fails, it must close the device
+        closed = []
+        fw2 = MockSm2UsbFirmware()
+        owned_dev = _make_device(fw2)
+        orig_close = owned_dev.close
+
+        def _track_close() -> None:
+            closed.append(True)
+            orig_close()
+
+        monkeypatch.setattr(owned_dev, "close", _track_close)
+        monkeypatch.setattr(Sm2Device, "open", classmethod(lambda _cls, **_kw: owned_dev))
+        with pytest.raises(Sm2InvalidParameterError):
+            Sm2CanBus(channel=0, bitrate=100, pins=(6, 14))
+        assert closed == [True]
+
+    def test_isotp_ncr_propagation_ff_bounds_interruption_and_ext_status(self):
+        fw = MockSm2UsbFirmware()
+        dev = _make_device(fw)
+        ch = dev.open_isotp(
+            tx_id=0x7E0,
+            rx_id=0x7E8,
+            ext_addr=(0xF1, 0x10),
+            n_cr_ms=2500,
+            mode="j2534_hw_fc",
+        )
+        assert ch.n_cr_timeout_s == pytest.approx(2.5)
+
+        # Unrelated rx_id with same ext_addr[0]=0xF1 must NOT trigger RX abort on 0x7E8
+        fw.can_rx_queues[0].append(
+            Sm2CanFrame(
+                arbitration_id=0x7E9,
+                data=bytes([0xF1, int(CanStatusEventType.ISOTP_RX_ERROR)]),
+                is_status_event=True,
+            )
+        )
+        # Unrelated tx_ext_addr on same tx_id must NOT trigger TX abort
+        fw.can_rx_queues[0].append(
+            Sm2CanFrame(
+                arbitration_id=0x7E0,
+                data=bytes([0x22, int(CanStatusEventType.ISOTP_TX_ERROR)]),
+                is_status_event=True,
+            )
+        )
+        # Unexpected SF arriving mid-multiframe aborts the stale FF and returns the new SF
+        fw.can_rx_queues[0].append(Sm2CanFrame(0x7E8, b"\xf1\x10\x0e\x01\x02\x03\x04\x05"))
+        fw.can_rx_queues[0].append(Sm2CanFrame(0x7E8, b"\xf1\x03\x7f\x21\x12\x00\x00\x00"))
+        assert ch.recv_pdu(timeout_s=0.5) == b"\x7f\x21\x12"
+
+        # Classic FF with total_len=7 (fits in SF when ea_off=0) must be rejected
+        ch_std = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, mode="j2534_hw_fc")
+        fw.can_rx_queues[0].append(Sm2CanFrame(0x7E8, b"\x10\x07\x01\x02\x03\x04\x05\x06"))
+        with pytest.raises(Sm2ProtocolError, match="invalid ISO-TP FF length"):
+            ch_std.recv_pdu(timeout_s=0.5)
 
     def test_isotp_tx_fifo_backpressure_and_status_errors(self):
         fw = MockSm2UsbFirmware()
