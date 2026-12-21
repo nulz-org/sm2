@@ -53,8 +53,8 @@ _LIBUSB_SEARCH_PATHS: tuple[str, ...] = (
     "/usr/local/lib/libusb-1.0.dylib",
 )
 
-# Default STM32 Full-Speed bulk endpoints used when descriptor lookup is mocked
-DEFAULT_EP_OUT = 0x01
+# Default SM2 / SM2 Pro Full-Speed USB bulk endpoints verified from smndis.sys (FUN_1400063b8)
+DEFAULT_EP_OUT = 0x02
 DEFAULT_EP_IN = 0x81
 
 
@@ -265,6 +265,7 @@ class Sm2UsbTransport:
         chunk_size: int = DEFAULT_USB_CHUNK_SIZE,
         interface_number: int | None = None,
         owns_device: bool = False,
+        send_async_continue: bool = False,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
@@ -275,6 +276,10 @@ class Sm2UsbTransport:
         self.chunk_size = max(HEADER_SIZE, int(chunk_size))
         self._interface_number = interface_number
         self._owns_device = owns_device
+        # Verified from sm2lib.dll FUN_10008000 / FUN_100076f0: over USB (PID 0x0001),
+        # unsolicited 0xFE packets are followed directly by another Bulk IN read without
+        # sending 0xFC; 0xFC continuation is only used on BT / Wi-Fi transports.
+        self._send_async_continue = bool(send_async_continue)
         self._clock = clock
         self._wall_clock = wall_clock
         self._sleep = sleep
@@ -380,7 +385,10 @@ class Sm2UsbTransport:
         buf = bytearray(first)
         while len(buf) < total_len:
             remaining = total_len - len(buf)
-            chunk = self._read_raw_chunk(remaining, timeout_ms=timeout_ms)
+            # Round Bulk IN reads up to a multiple of wMaxPacketSize to avoid
+            # LIBUSB_ERROR_OVERFLOW on macOS/Linux if the device sends a full packet.
+            aligned = ((remaining + self.chunk_size - 1) // self.chunk_size) * self.chunk_size
+            chunk = self._read_raw_chunk(aligned, timeout_ms=timeout_ms)
             if not chunk:
                 raise Sm2ProtocolError(
                     f"unexpected zero-length USB read while expecting {remaining} remaining bytes"
@@ -432,9 +440,10 @@ class Sm2UsbTransport:
                 if status == Opcode.ASYNC_EVENT:
                     if resp_payload:
                         self._ingest_async_payload(resp_payload)
-                    self._write_raw(
-                        encode_packet(Opcode.ASYNC_CONTINUE, b""), timeout_ms=timeout_ms
-                    )
+                    if self._send_async_continue:
+                        self._write_raw(
+                            encode_packet(Opcode.ASYNC_CONTINUE, b""), timeout_ms=timeout_ms
+                        )
                     continue
 
                 raise_for_status(status, opcode=op)

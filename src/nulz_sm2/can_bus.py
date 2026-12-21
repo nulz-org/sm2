@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - exercised when python-can is absent
 
 
 def _convert_can_filters(can_filters: Sequence[dict[str, Any]] | None) -> list[CanFilter] | None:
-    if can_filters is None:
+    if can_filters is None or len(can_filters) == 0:
         return None
     out: list[CanFilter] = []
     for flt in can_filters:
@@ -112,6 +112,8 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
         fd: bool = False,
         data_bitrate: int = 0,
         listen_only: bool = False,
+        termination_120_ohm: bool | None = None,
+        serial: str | None = None,
         can_filters: Sequence[dict[str, Any]] | None = None,
         receive_own_messages: bool = False,
         device: Sm2Device | None = None,
@@ -124,8 +126,12 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
 
         self._owns_device = device is None
         if device is None:
-            dev_index = int(channel) if isinstance(channel, int) or str(channel).isdigit() else 0
-            self.device = Sm2Device.open(index=dev_index)
+            if serial is not None:
+                self.device = Sm2Device.open(serial=serial)
+            elif isinstance(channel, int) or str(channel).isdigit():
+                self.device = Sm2Device.open(index=int(channel))
+            else:
+                self.device = Sm2Device.open(serial=str(channel))
         else:
             self.device = device
 
@@ -136,6 +142,7 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
         self._fd = bool(fd)
         self._data_bitrate = int(data_bitrate) if fd else 0
         self._listen_only = bool(listen_only)
+        self._termination_120_ohm = termination_120_ohm
         self._receive_own_messages = bool(receive_own_messages)
         self._rx_queue: deque[Sm2CanFrame] = deque(maxlen=4096)
         self._is_shutdown = False
@@ -148,6 +155,7 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
             bus_idx=bus_idx,
             fd_data_bitrate=self._data_bitrate,
             listen_only=self._listen_only,
+            termination_120_ohm=self._termination_120_ohm,
             filters=hw_filters,
         )
 
@@ -167,8 +175,14 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
             bus_idx=self.bus_idx,
             fd_data_bitrate=self._data_bitrate,
             listen_only=self._listen_only,
+            termination_120_ohm=self._termination_120_ohm,
             filters=hw_filters,
         )
+
+    def _enqueue_bus_frames(self, frames: Sequence[Sm2CanFrame]) -> None:
+        for frame in frames:
+            if not frame.is_status_event:
+                self._rx_queue.append(frame)
 
     def set_filters(self, filters: Sequence[dict[str, Any]] | None = None) -> None:
         if _BusBase is not object:
@@ -183,8 +197,7 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
             [frame],
             timeout_s=1.0 if timeout is None else max(0.05, float(timeout)),
         )
-        if rx:
-            self._rx_queue.extend(rx)
+        self._enqueue_bus_frames(rx)
         if self._receive_own_messages:
             self._rx_queue.append(frame)
 
@@ -192,23 +205,26 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
         if self._rx_queue:
             return _sm2_frame_to_message(self._rx_queue.popleft(), channel=self.bus_idx), True
 
-        wait_s = 0.0 if timeout is None else max(0.0, float(timeout))
         if timeout is None:
             # Blocking wait in short slices so shutdown interrupts promptly
             while not self._is_shutdown:
                 polled = self.device.recv_can_frames(self.bus_idx, max_frames=128, timeout_s=0.1)
-                if polled:
-                    self._rx_queue.extend(polled)
+                self._enqueue_bus_frames(polled)
+                if self._rx_queue:
                     return _sm2_frame_to_message(
                         self._rx_queue.popleft(), channel=self.bus_idx
                     ), True
             return None, True
 
-        polled = self.device.recv_can_frames(self.bus_idx, max_frames=128, timeout_s=wait_s)
-        if polled:
-            self._rx_queue.extend(polled)
-            return _sm2_frame_to_message(self._rx_queue.popleft(), channel=self.bus_idx), True
-        return None, True
+        deadline = self._clock() + max(0.0, float(timeout))
+        while True:
+            rem = max(0.0, deadline - self._clock())
+            polled = self.device.recv_can_frames(self.bus_idx, max_frames=128, timeout_s=rem)
+            self._enqueue_bus_frames(polled)
+            if self._rx_queue:
+                return _sm2_frame_to_message(self._rx_queue.popleft(), channel=self.bus_idx), True
+            if self._clock() >= deadline:
+                return None, True
 
     def recv(self, timeout: float | None = None) -> CanMessageLike | None:
         if _BusBase is not object:

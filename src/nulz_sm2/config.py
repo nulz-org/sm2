@@ -47,6 +47,15 @@ CAN_MAX_PERIODIC_SLOTS = 10
 CAN_PERIODIC_SLOT_SIZE = 16
 
 
+class GlobalFlags(IntFlag):
+    """Bit flags in ``0x50`` offset 1 (``global_flags``)."""
+
+    NONE = 0x00
+    ASYNC_EVENTS = 0x02  # BT / Wi-Fi async event push (extra_caps & 0x04)
+    CAN_6_14_TERMINATION = 0x04  # Force-enable 120-ohm termination on CAN pins 6/14
+    SM3_INTERRUPT_MODE = 0x08  # SM3-only interrupt mode (rejected on SM2 / SM2 Pro USB)
+
+
 class CanPinMux(IntEnum):
     """CAN transceiver pin multiplexer codes in ``CanBusHeader.pin_mux``."""
 

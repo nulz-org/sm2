@@ -9,17 +9,18 @@ Technical wire-level protocol specification for the Scanmatik 2 (`hw_type=1`) an
 | USB Vendor ID | `0x20A2` |
 | USB Product ID (SM2 / SM2 Pro) | `0x0001` |
 | USB Product ID (SM3) | `0x0002` (uses a different encapsulated host-driver IOCTL envelope; not covered here) |
-| USB Class | Vendor-specific (`0xFF`), single bulk interface with one Bulk OUT and one Bulk IN endpoint |
+| USB Class | Vendor-specific (`0xFF`), single active interface with Bulk OUT `0x02` and Bulk IN `0x81` (discovered dynamically from the active interface descriptor; verified from `smndis.sys` `FUN_1400063b8`) |
 | Endpoint `wMaxPacketSize` | 64 bytes (USB Full Speed; discovered dynamically from the active interface descriptor) |
+| USB Init / Control Transfers | Standard `GET_DESCRIPTOR(CONFIGURATION)` + `SELECT_CONFIGURATION` only. **No vendor-specific `CONTROL` transfers** are issued for `PID 0x0001` (verified from `smndis.sys` `FUN_140005cf8` / `FUN_1400063b8` / `FUN_14000d238`; `SET_FEATURE(0x2a)`/`0x15` and interrupt EP `0x83` are `PID 0x0002` SM3-only). |
 | External power requirement | SM2 Pro requires external 12V power on OBD pin 16 (and GND on pins 4/5) to boot its application firmware. On USB 5V power alone the device may enumerate, but application commands on the bulk endpoints do not respond. |
 
 ### Bulk Transfer Chunking
 
-Every command request and response is transmitted directly over the Bulk OUT and Bulk IN pipes with no extra USB-level encapsulation or trailing CRC:
+Every command request and response is transmitted directly over the Bulk OUT (`0x02`) and Bulk IN (`0x81`) pipes with no extra USB-level encapsulation, no ZLP requirement, and no trailing CRC (verified from `smndis.sys` `FUN_140005e60`):
 
-- **Host -> Device (Bulk OUT):** single bulk write of `4 + payload_len` bytes (Windows driver IOCTL `0x222005`).
-- **Device -> Host (Bulk IN):** read the first chunk of up to `wMaxPacketSize` (64) bytes (Windows driver IOCTL `0x22200A`). Validate the 4-byte header and extract `payload_len`. If `payload_len > (chunk_size - 4)`, issue a second Bulk IN read for the remaining `payload_len - (chunk_size - 4)` bytes.
-- **Pipe recovery:** on sync failure or stall, clear endpoint halts / reset the bulk pipes and retry the `0x86` echo probe (Windows driver IOCTL `0x22200E`, up to 10 retries with 300 ms delay).
+- **Host -> Device (Bulk OUT, `EP 0x02`):** single bulk write of `4 + payload_len` bytes (`URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER`, `TransferFlags = 0x00`, Windows IOCTL `0x222005`, 10 s timeout). No Zero-Length Packet (ZLP) is appended on 64-byte multiples.
+- **Device -> Host (Bulk IN, `EP 0x81`):** read the first chunk of up to `wMaxPacketSize` (64) bytes (`TransferFlags = 0x03` = `USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK`, Windows IOCTL `0x22200A`). Validate the 4-byte header and extract `payload_len`. If `payload_len > (chunk_size - 4)`, issue follow-up Bulk IN read(s) for the remaining bytes (aligned up to a multiple of `wMaxPacketSize` under `libusb` to avoid overflow).
+- **Pipe recovery:** on sync failure or stall, clear endpoint halts / reset the bulk pipes (`URB_FUNCTION_CLEAR_FEATURE_TO_ENDPOINT` / `IOCTL_INTERNAL_USB_RESET_PORT`, Windows IOCTL `0x22200E`, up to 10 retries with 300 ms delay) and retry the `0x86` echo probe.
 
 ## 2. Packet Framing
 
@@ -40,12 +41,12 @@ The adapter operates half-duplex per transaction, with asynchronous bus data pig
 
 1. Host sends `[opcode][len_le][hdr_sum][payload]` (for any normal command `opcode not in {0xFC, 0xFD, 0xFE}`).
 2. Host reads a reply frame `[status][resp_len][resp_sum][resp_payload]`:
-   - If `status == 0xFE` (**async event packet**): host parses and buffers the TLV events in `resp_payload`, then sends a zero-length continuation packet `[0xFC, 0x00, 0x00, 0x51]` (note `(0xFC + 0 + 0 + 0x55) & 0xFF = 0x51`) and loops reading the next reply until `status != 0xFE`.
+   - If `status == 0xFE` (**async event packet**): host parses and buffers the TLV events in `resp_payload`, then continues reading the next reply until `status != 0xFE`.
+     - **USB (`PID 0x0001`, `\\.\SmUsb000`):** verified from `sm2lib.dll` `FUN_10008000` and `FUN_100076f0` -- the host immediately issues the next Bulk IN read **without** sending `0xFC`.
+     - **Bluetooth / Wi-Fi (`extra_caps & 0x04 != 0`):** the host sends a zero-length continuation packet `[0xFC, 0x00, 0x00, 0x51]` (`hdr_sum = (0xFC + 0x55) & 0xFF = 0x51`) before reading the next packet.
    - If `status == 0x00` (`SMSTATUS_SUCCESS`): command succeeded; `resp_payload` contains the command reply.
    - Otherwise (`status != 0x00` and `status != 0xFE`): command failed with `SMSTATUS` code `status`.
-3. **Explicit async polling (`0xFD`):** when the device advertises async event support (capability bit 2 = `0x04`), the host may send `[0xFD, 0x00, 0x00, 0x52]` (`hdr_sum = (0xFD + 0x55) & 0xFF = 0x52`). The device replies with `status == 0xFE`:
-   - If `resp_len > 0`: host ingests the events and sends `0xFD` again until `resp_len == 0`.
-   - If `resp_len == 0`: no more queued async events.
+3. **Explicit async polling (`0xFD`, BT / Wi-Fi only):** when `extra_caps & 0x04 != 0` (set only by wireless transports, not SM2 / SM2 Pro USB where `extra_caps == 0`), the host may send `[0xFD, 0x00, 0x00, 0x52]` (`hdr_sum = (0xFD + 0x55) & 0xFF = 0x52`). The device replies with `status == 0xFE` (`resp_len > 0` -> ingest and repeat `0xFD`; `resp_len == 0` -> queue drained).
 
 ### Async Event TLV Format (`status == 0xFE`)
 
@@ -181,9 +182,9 @@ All bus parameters, pin multiplexer routes, Vprog/Vgnd switches, PWM outputs, SU
 
 | Wire Offset | Size | Type | Field |
 | --- | --- | --- | --- |
-| `0x00` | 1 | `uint8` | `global_mode` (`0..2`, default `0`) |
-| `0x01` | 1 | `uint8` | `global_flags`: bit 1 (`0x02`) = async push enable (when `cap_mask & 0x04`); bit 2 (`0x04`) = mode-2 host option; bit 3 (`0x08`) = interrupt-driven/cap bit 1 (`cap_mask & 0x02`) |
-| `0x02` | 1 | `uint8` | `kline_pullup_mode` (`0..3`, default `0`) |
+| `0x00` | 1 | `uint8` | `global_mode` (`0..2`, default `0`; `VKL` voltage override) |
+| `0x01` | 1 | `uint8` | `global_flags`: bit 1 (`0x02`) = async push enable (only when `extra_caps & 0x04`, i.e. BT / Wi-Fi; `0` on SM2 / SM2 Pro USB); bit 2 (`0x04`) = force-enable internal 120-ohm termination resistor on CAN pins 6/14 (`Can6_14ResistorMode == 2`); bit 3 (`0x08`) = SM3-only interrupt mode (`extra_caps & 0x02`; rejected on SM2 / SM2 Pro USB) |
+| `0x02` | 1 | `uint8` | `kline_pullup_mode` (`0..3`, default `0`; 2-bit `PULLUP` override mask) |
 | `0x03` | 4 | `uint32 LE` | `reserved` (`0`) |
 | `0x07` | 1 | `uint8` | `aux_pin0` (`0..18`, default `0`) |
 | `0x08` | 1 | `uint8` | `aux_pin1` (`0..18`, default `0`) |
@@ -216,7 +217,7 @@ All bus parameters, pin multiplexer routes, Vprog/Vgnd switches, PWM outputs, SU
 | `0x10` | 2 | `uint16 LE` | `flags`: bits `0..2` = `3` to remap K-Line pins 6/14 via CAN transceiver (`SM_ISO_PINS_06_14_REMAP_TO_CAN`); bit 4 (`0x0010`) = odd parity; bit 5 (`0x0020`) = even parity |
 | `0x12` | 2 | `uint16 LE` | `rx_timeout_ms` (`0..6500`, default `6500` = `0x1964`) |
 | `0x14` | 2 | `uint16 LE` | `w_timeout_ms` (`0..6500`, default `300` = `0x012C`) |
-| `0x16` | 2 | `uint16 LE` | `p1_max_ms` (`0..6500` ms; RX inter-byte timeout generating `0x4000` message-end marker) |
+| `0x16` | 2 | `uint16 LE` | `p1_max_ms` (`0..6500` ms; RX inter-byte timeout generating `0x1000` message-end marker) |
 | `0x18` | 3 | `bytes` | `reserved` (`0`) |
 
 ### `CanBusHeader` Block (`0xB8` = 184 Bytes)
@@ -310,9 +311,17 @@ Transfers a batch of TX CAN frames to one controller and fetches queued RX frame
     - bytes 2..3 (`uint16 LE`, RX in `0xFE` events): bits `0..1` = `bus_idx` (`0..2`)
   - `word1` (`uint32 LE` at `+4`): `wire_can_id`:
     - Bit 31 (`0x80000000`): `1` = 29-bit extended ID, `0` = 11-bit standard ID
-    - Bit 29 (`0x20000000`): `1` = `SW_CAN_HV_TX` (Single-Wire CAN High-Voltage wakeup transmit, J2534 `TxFlags` bit 10 = `0x00000400`; not CAN RTR)
+    - Bit 29 (`0x20000000`): direction-dependent flag (not CAN RTR):
+      - **TX (`0x1C` request):** `1` = `SW_CAN_HV_TX` (Single-Wire CAN High-Voltage wakeup transmit, J2534 `TxFlags` bit 10 = `0x00000400`)
+      - **RX (`0x1C` reply / `0xFE` event):** `1` = **adapter-synthesized ISO-TP / periodic status notification frame** (not a bus frame; dispatched by `BusDriverCAN::poll` `FUN_1002a010` to `FUN_10036f90`), where `data[1]` identifies the event:
+        - `0x01`: hardware ISO-TP multi-frame TX complete (`ISOTP_TX_DONE`)
+        - `0x02`: hardware ISO-TP multi-frame TX failed / aborted (`ISOTP_TX_ERROR`, e.g. `N_Bs` timeout / FC OVFLW)
+        - `0x03`: hardware ISO-TP multi-frame RX aborted / timed out (`ISOTP_RX_ERROR`, e.g. `N_Cr` timeout)
+        - `0x04`: hardware periodic TX slot `data[2]` fired (`PERIODIC_TX_FIRED`, `FUN_100380f0`)
     - Bits `0..28` (or `0..10`): CAN arbitration ID
   - `data` (at `+8`): `dlc` payload bytes, zero-padded to the 16-byte record boundary.
+
+> **TX FIFO backpressure & loopback:** `canN_tx_free_blocks` in the 20-byte FIFO status counts free **16-byte blocks** (`sm2lib_138` rejects any `0x1C` batch whose total block count exceeds `canN_tx_free_blocks` or `(MAX_PAYLOAD_SIZE - 3) // 16 = 256`). The adapter does **not** echo transmitted CAN frames back on `0x1C`; J2534 `LOOPBACK` (`TX_MSG_TYPE`) is synthesized on the host (`FUN_10033c00` / `FUN_10033ae0`).
 
 > **Timestamps:** The SM2 / SM2 Pro wire protocol does not carry hardware timestamps in `0x1C`, `0x1D`, or `0xFE` records. The vendor J2534 driver assigns host timestamps (`timeGetTime() * 1000` in microseconds) when enqueuing received messages.
 
@@ -421,16 +430,15 @@ Exposed by `sm2lib.dll` (`sm2lib_1105`) for single-transaction hardware ISO-TP (
 
 ## 9. Known Gaps, Unverified Hardware Details, and Out-of-Scope Features
 
-This specification was derived from static reverse engineering of `sm2lib.dll` and `smj2534.dll` (v1.0.0.124). The following items are explicitly noted as unverified on physical hardware or intentionally outside the scope of this driver:
+This specification was derived from static reverse engineering of `smndis.sys` (v1.00.00.18), `sm2lib.dll`, and `smj2534.dll` (v1.0.0.124). The following items remain unverified on physical hardware or are intentionally outside the scope of this driver:
 
-### Unverified on Physical SM2 Pro Hardware (`smusb.sys` Absent)
+### Pending Physical SM2 Pro Hardware Verification
 
-- **USB lower layer (`smusb.sys`):** The Windows kernel USB driver binary (`smusb.sys`) was not analyzed. While `sm2lib.dll` issues raw bulk writes (`0x222005`), bulk reads (`0x22200A`), and pipe resets (`0x22200E`) to `\\.\SmUsb000`, it has not yet been verified on a live SM2 Pro whether `smusb.sys` sends any vendor-specific USB `CONTROL` setup packet during open/reset, or whether a Zero-Length Packet (ZLP) is required when a host bulk write is an exact multiple of `wMaxPacketSize` (64 bytes).
-- **Live ECU validation:** All framing, ISO-TP, K-Line, pin mux, and Vprog behavior has been verified against offline unit tests and an in-memory protocol emulator; live bench/vehicle verification on physical SM2 Pro hardware is pending.
+- **Live bench / ECU validation:** The USB lower layer (`smndis.sys`), packet framing, CAN/CAN-FD shuttle, hardware ISO-TP, K-Line, pin mux, 120-ohm termination, and Vprog logic have been verified against the vendor Windows binaries and an offline protocol emulator; live macOS `libusb` bench verification on physical SM2 Pro hardware (with 12V on OBD pin 16) is pending.
 
 ### Partially Decoded Fields in Implemented Commands
 
-- **`0x50` global prefix:** `global_mode` (`0..2`), `kline_pullup_mode` (`0..3` -- exact resistor/voltage values), `aux_pin0` / `aux_pin1` (`0..18`), and the exact hardware effect of `global_flags` bit 2 (`0x04`, related to the `Can6_14ResistorMode` 120-ohm termination setting).
+- **`0x50` global prefix:** Exact voltage/resistor levels behind `global_mode` (`VKL` override `0..2`), `kline_pullup_mode` (`PULLUP` 2-bit override mask `0..3`), and `aux_pin0` / `aux_pin1` (`0..18`) (handled inside obfuscated `.reloc` IOCTL handlers `0x9D845F3`/`0x9D845F4` in `smj2534.dll`).
 - **CAN controller config:** `CanBusHeader.flags` bit 1 (`0x02`), exact MCU units for `tx_timeout_param` / `rx_timeout_param` / `extra_timeout_param` (J2534 uses `10, 10, 0`), and `CanFilter.rx_extra_param` (`0x3A`).
 - **`0x1C` / `0xFE` unused flag bits:** `word0` flag bits `0x01`, `0x04`, `0x08`, `0x10` and upper bits `word0[18..31]` are not consumed by `smj2534.dll` and have not been mapped to firmware states.
 - **CAN-FD ISO-TP TX:** `Sm2IsoTpChannel` supports ISO 15765-2:2016 CAN-FD SF and 32-bit FF decoding on RX, while TX segmentation currently emits classic 8-byte ISO-TP frames (up to 4095 bytes).

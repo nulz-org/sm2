@@ -18,6 +18,7 @@ from nulz_sm2.config import (
     CanFilterType,
     CanPeriodicMessage,
     CanPinMux,
+    GlobalFlags,
     IsoTpFilterFlags,
     PwmConfig,
     SuartConfig,
@@ -50,8 +51,10 @@ from nulz_sm2.kline import (
 )
 from nulz_sm2.protocol import (
     CAN_ID_EXT_FLAG,
+    CAN_ID_STATUS_EVENT_FLAG,
     MAX_PAYLOAD_SIZE,
     AsyncEventType,
+    CanStatusEventType,
     DeviceHardwareType,
     FifoStatus,
     FiveBaudFlags,
@@ -114,8 +117,9 @@ class TestDeviceInfoAndVoltages:
         assert info.app_version == 0x1070
         assert info.hw_type == DeviceHardwareType.SM2_PRO
         assert info.cap_mask == 0xFFE1FFFF
+        assert info.extra_caps == 0
         assert info.is_app_running
-        assert info.supports_async_events
+        assert not info.supports_async_events
 
     def test_decode_voltages_0x20(self):
         reading = decode_voltage_reading(struct.pack("<HH", 12650, 16020))
@@ -310,11 +314,29 @@ class TestCanShuttleAndAsyncEvents:
         assert decoded[0].data == f_std.data
         assert decoded[1].arbitration_id == 0x18DA10F1
         assert decoded[1].is_extended_id
-        assert decoded[1].sw_can_hv_tx
+        assert decoded[1].is_status_event
         assert decoded[2].is_fd
         assert decoded[2].bitrate_switch
         assert decoded[2].error_state_indicator
         assert decoded[2].data == bytes(range(24))
+
+    def test_can_rx_status_event_and_termination_flag(self):
+        # RX record with wire_id bit 29 set -> adapter status notification frame
+        raw_status_rec = struct.pack(
+            "<II8s",
+            3,  # dlc=3, flags=0
+            0x7E0 | CAN_ID_STATUS_EVENT_FLAG,
+            bytes([0x00, int(CanStatusEventType.ISOTP_TX_ERROR), 0x00]).ljust(8, b"\x00"),
+        )
+        decoded = decode_can_frame_records(raw_status_rec)
+        assert len(decoded) == 1
+        assert decoded[0].is_status_event
+        assert decoded[0].arbitration_id == 0x7E0
+        assert decoded[0].status_event_type == CanStatusEventType.ISOTP_TX_ERROR
+
+        cfg = AdapterConfig(global_flags=int(GlobalFlags.CAN_6_14_TERMINATION))
+        p50, _, _ = encode_config_packets(cfg)
+        assert p50[0x01] == int(GlobalFlags.CAN_6_14_TERMINATION) == 0x04
 
     def test_can_shuttle_response_and_async_0xfe_tlv(self):
         fifo = FifoStatus(can0_tx_free=64, can0_rx_queued=1, suart_rx_queued=3)

@@ -12,21 +12,30 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from nulz_sm2.can_bus import Sm2CanBus
+from nulz_sm2.cli import main as cli_main
 from nulz_sm2.config import (
     SHORT_TO_GROUND,
     VOLTAGE_OFF,
     CanFilterType,
     CanPinMux,
+    GlobalFlags,
 )
 from nulz_sm2.device import Sm2Device
-from nulz_sm2.errors import Sm2InvalidParameterError, Sm2TimeoutError, SmStatus
+from nulz_sm2.errors import (
+    Sm2InvalidParameterError,
+    Sm2ProtocolError,
+    Sm2TimeoutError,
+    SmStatus,
+)
 from nulz_sm2.kline import (
     FastInitTimings,
     append_kline_checksum,
     encode_suart_tx_words,
 )
 from nulz_sm2.protocol import (
+    CAN_ID_STATUS_EVENT_FLAG,
     AsyncEventType,
+    CanStatusEventType,
     DeviceHardwareType,
     FifoClearMask,
     FifoStatus,
@@ -40,7 +49,7 @@ from nulz_sm2.protocol import (
     encode_fifo_status,
     encode_packet,
 )
-from nulz_sm2.transport import Sm2UsbTransport
+from nulz_sm2.transport import DEFAULT_EP_OUT, Sm2UsbTransport
 
 
 class MockSm2UsbFirmware:
@@ -76,6 +85,9 @@ class MockSm2UsbFirmware:
         self.kline_fast_init_reply: bytes = append_kline_checksum(b"\x83\xf1\x10\xc1\xef\x8f")
         self.halt_clears = 0
         self.drop_next_writes = 0
+        self.seen_opcodes: list[int] = []
+        self.can0_tx_free_override: int | None = None
+        self.can_shuttle_calls = 0
 
     def clear_halt(self, _ep: int) -> None:
         self.halt_clears += 1
@@ -90,7 +102,9 @@ class MockSm2UsbFirmware:
 
     def _fifo_status(self) -> FifoStatus:
         return FifoStatus(
-            can0_tx_free=128,
+            can0_tx_free=(
+                self.can0_tx_free_override if self.can0_tx_free_override is not None else 128
+            ),
             can0_rx_queued=len(self.can_rx_queues[0]),
             can1_tx_free=128,
             can1_rx_queued=len(self.can_rx_queues[1]),
@@ -129,6 +143,7 @@ class MockSm2UsbFirmware:
         return SmStatus.SUCCESS, encode_fifo_status(self._fifo_status())
 
     def _cmd_can_shuttle(self, payload: bytes) -> tuple[int, bytes]:
+        self.can_shuttle_calls += 1
         bus_idx, max_rx = struct.unpack_from("<BH", payload, 0)
         tx_frames = decode_can_frame_records(payload, offset=3, default_bus_idx=bus_idx)
         for frame in tx_frames:
@@ -137,7 +152,12 @@ class MockSm2UsbFirmware:
         q = self.can_rx_queues[bus_idx]
         count = 0
         while q and count < max_rx:
-            out.extend(encode_can_frame_record(q.popleft()))
+            item = q.popleft()
+            rec = encode_can_frame_record(item)
+            if item.is_status_event:
+                w0, wire_id = struct.unpack_from("<II", rec, 0)
+                rec = struct.pack("<II", w0, wire_id | CAN_ID_STATUS_EVENT_FLAG) + rec[8:]
+            out.extend(rec)
             count += 1
         return SmStatus.SUCCESS, bytes(out)
 
@@ -196,6 +216,7 @@ class MockSm2UsbFirmware:
             self.drop_next_writes -= 1
             return len(data)
         op, length = decode_packet_header(data[:4])
+        self.seen_opcodes.append(op)
         payload = bytes(data[4 : 4 + length])
         if op == Opcode.ASYNC_POLL:
             ev = self.async_queue.popleft() if self.async_queue else b""
@@ -246,12 +267,18 @@ class TestTransportAndDevice:
     def test_async_0xfe_interleaving_and_0xfd_polling(self):
         fw = MockSm2UsbFirmware()
         dev = _make_device(fw)
+        # USB SM2 Pro default: no async push bit set in 0x50, Bulk OUT EP is 0x02
+        assert DEFAULT_EP_OUT == 0x02
+        assert fw.last_config_50[0x01] == 0x00
+
         async_frame = Sm2CanFrame(arbitration_id=0x321, data=b"\xde\xad\xbe\xef", bus_idx=1)
         rec = encode_can_frame_record(async_frame, include_bus_idx=True)
         fw.async_queue.append(struct.pack("<BBH", AsyncEventType.CAN_RX, 0, len(rec)) + rec)
 
         vbatt = dev.read_vbatt()
         assert vbatt == pytest.approx(12.85)
+        # Over USB, 0xFE must be consumed directly without sending 0xFC
+        assert Opcode.ASYNC_CONTINUE not in fw.seen_opcodes
         drained = dev.transport.drain_can_rx(1)
         assert len(drained) == 1
         assert drained[0].arbitration_id == 0x321
@@ -384,6 +411,88 @@ class TestCanAndHardwareIsoTp:
         fd_sf = bytes([0x00, len(fd_pdu)]) + fd_pdu + b"\x00\x00\x00"
         fw.can_rx_queues[0].append(Sm2CanFrame(0x7E8, fd_sf, is_fd=True, bitrate_switch=True))
         assert ch.recv_pdu(timeout_s=0.5) == fd_pdu
+
+    def test_can_termination_empty_filters_and_status_event_filtering(self):
+        fw = MockSm2UsbFirmware()
+        dev = _make_device(fw)
+        # Empty can_filters=[] must behave like None (pass-all std + ext = 2 filters)
+        bus = Sm2CanBus(
+            channel=0,
+            bitrate=500_000,
+            pins=(6, 14),
+            termination_120_ohm=True,
+            can_filters=[],
+            device=dev,
+        )
+        assert fw.last_config_50[0x01] & GlobalFlags.CAN_6_14_TERMINATION
+        nf0 = fw.last_config_50[0x78 + 0x0C]
+        assert nf0 == 2
+
+        # Adapter status event frame (wire_id bit 29) must not leak through Sm2CanBus.recv()
+        fw.can_rx_queues[0].append(
+            Sm2CanFrame(
+                arbitration_id=0x7E0,
+                data=bytes([0x00, int(CanStatusEventType.ISOTP_TX_DONE)]),
+                is_status_event=True,
+            )
+        )
+        fw.can_rx_queues[0].append(Sm2CanFrame(arbitration_id=0x123, data=b"\xca\xfe"))
+        msg = bus.recv(timeout=0.1)
+        assert msg is not None
+        assert msg.arbitration_id == 0x123
+        assert bytes(msg.data) == b"\xca\xfe"
+
+        dev.set_can_termination(enabled=False)
+        assert not (fw.last_config_50[0x01] & GlobalFlags.CAN_6_14_TERMINATION)
+        bus.shutdown()
+
+    def test_isotp_tx_fifo_backpressure_and_status_errors(self):
+        fw = MockSm2UsbFirmware()
+        fw.can0_tx_free_override = 2  # only 2 blocks per shuttle
+        dev = _make_device(fw)
+        ch = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, mode="j2534_hw_fc")
+
+        # 28-byte PDU -> 1 FF + 4 CF = 5 classic CAN frames -> requires 3 shuttles (2 + 2 + 1)
+        ch.send_pdu(bytes(range(28)), timeout_s=1.0)
+        assert len(fw.sent_can_frames) == 5
+        assert fw.can_shuttle_calls == 3
+
+        # Adapter ISOTP_TX_ERROR status event aborts immediately
+        fw.can_rx_queues[0].append(
+            Sm2CanFrame(
+                arbitration_id=0x7E0,
+                data=bytes([0x00, int(CanStatusEventType.ISOTP_TX_ERROR)]),
+                is_status_event=True,
+            )
+        )
+        with pytest.raises(Sm2ProtocolError, match="ISO-TP TX abort"):
+            ch.send_pdu(b"\x21\x10", timeout_s=1.0)
+
+        # Adapter ISOTP_RX_ERROR status event raises Sm2TimeoutError immediately
+        fw.can_rx_queues[0].append(
+            Sm2CanFrame(
+                arbitration_id=0x7E8,
+                data=bytes([0x00, int(CanStatusEventType.ISOTP_RX_ERROR)]),
+                is_status_event=True,
+            )
+        )
+        with pytest.raises(Sm2TimeoutError, match="ISO-TP RX abort"):
+            ch.recv_pdu(timeout_s=1.0)
+
+
+class TestCli:
+    def test_cli_info_and_vbatt(self, monkeypatch, capsys):
+        fw = MockSm2UsbFirmware(vbatt_mv=12345)
+        monkeypatch.setattr(Sm2Device, "open", classmethod(lambda _cls, **_kw: _make_device(fw)))
+
+        assert cli_main(["info"]) == 0
+        out = capsys.readouterr().out
+        assert "SM2_PRO" in out
+        assert "12.345 V" in out
+
+        assert cli_main(["vbatt"]) == 0
+        out = capsys.readouterr().out
+        assert "VBATT=12.345V" in out
 
 
 class TestKLine:

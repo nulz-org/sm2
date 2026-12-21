@@ -30,9 +30,14 @@ DEFAULT_USB_CHUNK_SIZE = 64
 
 # CAN wire ID flags
 CAN_ID_EXT_FLAG = 0x80000000
-CAN_ID_SW_CAN_HV_FLAG = 0x20000000  # J2534 SW_CAN_HV_TX (TxFlags bit 10)
+# Bit 29 (0x20000000) is direction-dependent on the wire:
+# - TX (0x1C request): J2534 SW_CAN_HV_TX (TxFlags bit 10)
+# - RX (0x1C reply / 0xFE event): adapter-synthesized ISO-TP / periodic status event
+CAN_ID_SW_CAN_HV_FLAG = 0x20000000
+CAN_ID_STATUS_EVENT_FLAG = 0x20000000
 CAN_ID_SFF_MASK = 0x000007FF
 CAN_ID_EFF_MASK = 0x1FFFFFFF
+CAN_MAX_SHUTTLE_TX_BLOCKS = (MAX_PAYLOAD_SIZE - 3) // 16  # 256 16-byte blocks per 0x1C
 
 # CAN frame payload valid lengths for CAN-FD
 CAN_FD_VALID_LENGTHS = frozenset({0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64})
@@ -100,6 +105,15 @@ class CanFrameFlags(IntFlag):
     FD_BRS = 0x20
     FD_FORMAT = 0x40
     FD_ESI = 0x80  # RX-only Error State Indicator
+
+
+class CanStatusEventType(IntEnum):
+    """Notification code in ``data[1]`` of RX status frames (``wire_id & 0x20000000``)."""
+
+    ISOTP_TX_DONE = 0x01
+    ISOTP_TX_ERROR = 0x02
+    ISOTP_RX_ERROR = 0x03
+    PERIODIC_TX_FIRED = 0x04
 
 
 class SuartWordFlag(IntFlag):
@@ -221,7 +235,12 @@ class DeviceInfo:
 
     @property
     def supports_async_events(self) -> bool:
-        return bool(self.cap_mask & 0x04)
+        """Whether ``extra_caps`` bit 2 (``0x04``) enables ``0xFD`` / ``0xFC`` async polling.
+
+        Note: over USB (``PID 0x0001``), SM2 and SM2 Pro report ``extra_caps == 0``;
+        bit 2 is only set by Bluetooth / Wi-Fi transports in ``sm2lib.dll``.
+        """
+        return bool(self.extra_caps & 0x04)
 
 
 def decode_device_info(payload: bytes) -> DeviceInfo:
@@ -384,12 +403,23 @@ class Sm2CanFrame:
     data: bytes
     is_extended_id: bool = False
     sw_can_hv_tx: bool = False
+    is_status_event: bool = False
     is_fd: bool = False
     bitrate_switch: bool = False
     error_state_indicator: bool = False
     ext_addr_flag: bool = False
     bus_idx: int = 0
     timestamp_s: float = 0.0
+
+    @property
+    def status_event_type(self) -> CanStatusEventType | None:
+        """Return the adapter status event code for RX status frames, else ``None``."""
+        if not self.is_status_event or len(self.data) < 2:
+            return None
+        try:
+            return CanStatusEventType(self.data[1])
+        except ValueError:
+            return None
 
     def wire_flags(self) -> int:
         flags = 0
@@ -461,13 +491,13 @@ def decode_can_frame_records(
             )
         if dlc > record_len - 8:
             raise Sm2ProtocolError(f"invalid CAN shuttle dlc {dlc}")
-        arb_id, is_ext, sw_can_hv = decode_wire_can_id(int(wire_id))
+        arb_id, is_ext, is_status_ev = decode_wire_can_id(int(wire_id))
         frames.append(
             Sm2CanFrame(
                 arbitration_id=arb_id,
                 data=bytes(buf[pos + 8 : pos + 8 + dlc]),
                 is_extended_id=is_ext,
-                sw_can_hv_tx=sw_can_hv,
+                is_status_event=is_status_ev,
                 is_fd=bool(flags & CanFrameFlags.FD_FORMAT),
                 bitrate_switch=bool(flags & CanFrameFlags.FD_BRS),
                 error_state_indicator=bool(flags & CanFrameFlags.FD_ESI),
