@@ -208,6 +208,15 @@ class TestConfigPackets0x50To0x52:
         assert iso_flags & IsoTpFilterFlags.FRAME_PAD
         assert iso_flags & IsoTpFilterFlags.OVERRIDE_RX_BS
         assert iso_flags & IsoTpFilterFlags.OVERRIDE_RX_STMIN
+        # Verify 59-byte Flow Control filter timing & pad offsets against FUN_10037e10:
+        # +0x14=N_As, +0x18=N_Bs, +0x1C=N_Br(0), +0x22=0xFF, +0x23=N_Ar, +0x27=N_Cr,
+        # +0x2B=N_Cs(0), +0x2F=wft_timeout, +0x3A=pad_byte
+        n_as, n_bs, n_br = struct.unpack_from("<III", raw_flt, 0x14)
+        assert (n_as, n_bs, n_br) == (1_000_000, 1_000_000, 0)
+        assert raw_flt[0x22] == 0xFF
+        n_ar, n_cr, n_cs, wft_to = struct.unpack_from("<IIII", raw_flt, 0x23)
+        assert (n_ar, n_cr, n_cs, wft_to) == (1_000_000, 1_000_000, 0, 333_333)
+        assert raw_flt[0x3A] == 0x00
 
         cfg = AdapterConfig(
             can0=CanBusConfig(
@@ -402,6 +411,8 @@ class TestIsoTp0x0BAndKlineCodecs:
         reply = struct.pack("<IB", 0x7E8, 0) + b"\x61\x10\x01\x02"
         rx_id, is_ext, ea, pdu = decode_isotp_exchange_response(reply)
         assert (rx_id, is_ext, ea, pdu) == (0x7E8, False, 0, b"\x61\x10\x01\x02")
+        with pytest.raises(Sm2TimeoutError, match="no response"):
+            decode_isotp_exchange_response(b"")
 
     def test_kline_checksum_and_suart_framing(self):
         msg = b"\x81\x10\xf1\x81"

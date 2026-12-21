@@ -140,7 +140,9 @@ class MockSm2UsbFirmware:
             self.can_rx_queues[2].clear()
         if mask & FifoClearMask.SUART_RX:
             self.suart_rx_queue.clear()
-        return SmStatus.SUCCESS, encode_fifo_status(self._fifo_status())
+        st = self._fifo_status()
+        # Physical SM2 Pro firmware (app_version 0x1070) returns 4 bytes (can0_tx_free, rx_queued)
+        return SmStatus.SUCCESS, struct.pack("<HH", st.can0_tx_free, st.can0_rx_queued)
 
     def _cmd_can_shuttle(self, payload: bytes) -> tuple[int, bytes]:
         self.can_shuttle_calls += 1
