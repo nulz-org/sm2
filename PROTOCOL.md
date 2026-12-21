@@ -182,7 +182,7 @@ All bus parameters, pin multiplexer routes, Vprog/Vgnd switches, PWM outputs, SU
 | Wire Offset | Size | Type | Field |
 | --- | --- | --- | --- |
 | `0x00` | 1 | `uint8` | `global_mode` (`0..2`, default `0`) |
-| `0x01` | 1 | `uint8` | `global_flags` (bit 1 `0x02`: async push enable; bit 2 `0x04`: extended mode; bit 3 `0x08`: cap bit 1) |
+| `0x01` | 1 | `uint8` | `global_flags`: bit 1 (`0x02`) = async push enable (when `cap_mask & 0x04`); bit 2 (`0x04`) = mode-2 host option; bit 3 (`0x08`) = interrupt-driven/cap bit 1 (`cap_mask & 0x02`) |
 | `0x02` | 1 | `uint8` | `kline_pullup_mode` (`0..3`, default `0`) |
 | `0x03` | 4 | `uint32 LE` | `reserved` (`0`) |
 | `0x07` | 1 | `uint8` | `aux_pin0` (`0..18`, default `0`) |
@@ -195,7 +195,7 @@ All bus parameters, pin multiplexer routes, Vprog/Vgnd switches, PWM outputs, SU
 | `0x2C` | 45 | `bytes` | J1850 configuration block (zeroed when unused) |
 | `0x59` | 14 | `PwmConfig` | PWM0: `[flags:1][pin:1][period_ns:4][ontime_ns:4][extra_ns:4]` |
 | `0x67` | 14 | `PwmConfig` | PWM1: `[flags:1][pin:1][period_ns:4][ontime_ns:4][extra_ns:4]` |
-| `0x75` | 3 | `bytes` | `tail_flags` (`[u16 LE][u8]`, default `0`) |
+| `0x75` | 3 | `bytes` | `ndis_config` (`[enabled:u16 LE][eth_option:u8]`, used by `BusDriverNDIS` / DoIP; `0` when unused) |
 | `0x78` | 184 | `CanBusHeader` | CAN0 controller header (`0xB8` bytes) |
 | `0x130` | `N * 59` | `CanFilter[N]` | CAN0 hardware filters (`N = can0.num_filters`, `0 <= N <= 64`) |
 
@@ -237,7 +237,7 @@ Used at `0x50` offset `0x78` (CAN0), `0x51` offset `0x00` (CAN1), and `0x52` off
 | `0x10` | 2 | `uint16 LE` | `rx_timeout_param` (`0..6500`, `10` in J2534 mode) |
 | `0x12` | 2 | `uint16 LE` | `extra_timeout_param` (`0..6500`, `0` in J2534 mode) |
 | `0x14` | 4 | `bytes` | `reserved` (`0`) |
-| `0x18` | 160 | `Periodic[10]` | 10 hardware periodic CAN TX slots, 16 bytes each: `[interval_ms:u16][flags:u8][dlc:u8 (<=8)][can_id:u32][data:8]` |
+| `0x18` | 160 | `Periodic[10]` | 10 hardware periodic CAN TX slots, 16 bytes each: `[interval_ms:u16][flags:u8][dlc:u8 (<=8)][can_id:u32][data:8]` (`flags` uses the same TX bit layout as `0x1C`: `0x02` ext addr, `0x20` FD BRS, `0x40` FD format) |
 
 ### Pin Multiplexer Routing Table (SM2 Pro, `hw_type=2/3`)
 
@@ -265,7 +265,7 @@ Appended immediately after `CanBusHeader` (`num_filters` entries, max 64 per CAN
 | `0x0A` | 1 | `uint8` | `filter_type`: `0` = `PASS_FILTER`, `1` = `BLOCK_FILTER`, `2` = `FLOW_CONTROL_FILTER` (hardware ISO-TP) |
 | `0x0B` | 1 | `uint8` | `flow_control_ext_addr` (for `filter_type == 2`) |
 | `0x0C` | 4 | `uint32 LE` | `flow_control_id` (TX CAN ID for `filter_type == 2`; bit 31 = 29-bit flag) |
-| `0x10` | 4 | `uint32 LE` | `iso_flags` (bit 11 `0x0800` = enable HW FC; bit 6 `0x0040` = `ISO15765_FRAME_PAD`; bit 5 `0x0020` = `ISO15765_ADDR_TYPE`; bit 0 `0x0001` = override TX BS; bit 1 `0x0002` = override TX STmin; bit 2 `0x0004` = override RX BS; bit 3 `0x0008` = override RX STmin) |
+| `0x10` | 4 | `uint32 LE` | `iso_flags` (bit 11 `0x0800` = enable HW FC; bit 7 `0x0080` = OEM-app quirk flag; bit 6 `0x0040` = `ISO15765_FRAME_PAD`; bit 5 `0x0020` = `ISO15765_ADDR_TYPE`; bit 0 `0x0001` = override TX BS; bit 1 `0x0002` = override TX STmin; bit 2 `0x0004` = override RX BS; bit 3 `0x0008` = override RX STmin) |
 | `0x14` | 4 | `uint32 LE` | `n_as_us` (`N_As` timeout in microseconds) |
 | `0x18` | 4 | `uint32 LE` | `n_ar_us` (`N_Ar` timeout in microseconds) |
 | `0x1C` | 4 | `uint32 LE` | `n_bs_us` (`N_Bs` timeout in microseconds) |
@@ -276,7 +276,7 @@ Appended immediately after `CanBusHeader` (`num_filters` entries, max 64 per CAN
 | `0x27` | 4 | `uint32 LE` | `n_cr_us` (`N_Cr` timeout in microseconds) |
 | `0x2B` | 4 | `uint32 LE` | `n_cs_us` (`N_Cs` timeout in microseconds) |
 | `0x2F` | 4 | `uint32 LE` | `wft_timeout_us` (`max(n_br_us // 3, 1000)`) |
-| `0x33` | 4 | `uint32 LE` | `max_rx_pdu_size` (`0x0FFF` for classic CAN, `0x101C` for CAN-FD) |
+| `0x33` | 4 | `uint32 LE` | `max_rx_pdu_size` (`0x0FFF` for classic CAN; `0x101C - ext_addr` for CAN-FD ISO-TP) |
 | `0x37` | 1 | `uint8` | `wft_max` (`ISO15765_WFT_MAX`) |
 | `0x38` | 1 | `uint8` | `rx_bs` (Flow Control Block Size sent by MCU, used if `iso_flags & 0x0004`) |
 | `0x39` | 1 | `uint8` | `rx_stmin` (Flow Control STmin sent by MCU, used if `iso_flags & 0x0008`) |
@@ -303,16 +303,18 @@ Transfers a batch of TX CAN frames to one controller and fetches queued RX frame
   - `word0` (`uint32 LE` at `+0`):
     - byte 0: `dlc` (actual data length in bytes)
     - byte 1: `flags`:
-      - `0x02`: `ISO15765_ADDR_TYPE` (extended addressing / TX indication)
-      - `0x20`: `CAN_FD_ESI`
-      - `0x40`: `CAN_FD_FORMAT` (EDL / FDF)
-      - `0x80`: `CAN_FD_BRS`
+      - `0x02`: `ISO15765_ADDR_TYPE` (extended addressing, J2534 `0x00000080`)
+      - `0x20`: `CAN_FD_BRS` (Bit Rate Switch, J2534 `0x00080000`, TX and RX)
+      - `0x40`: `CAN_FD_FORMAT` (FD frame format, J2534 `0x00100000`, TX and RX)
+      - `0x80`: `CAN_FD_ESI` (Error State Indicator, J2534 `0x00200000`, RX-only)
     - bytes 2..3 (`uint16 LE`, RX in `0xFE` events): bits `0..1` = `bus_idx` (`0..2`)
   - `word1` (`uint32 LE` at `+4`): `wire_can_id`:
     - Bit 31 (`0x80000000`): `1` = 29-bit extended ID, `0` = 11-bit standard ID
-    - Bit 29 (`0x20000000`): `1` = RTR (Remote Transmission Request)
+    - Bit 29 (`0x20000000`): `1` = `SW_CAN_HV_TX` (Single-Wire CAN High-Voltage wakeup transmit, J2534 `TxFlags` bit 10 = `0x00000400`; not CAN RTR)
     - Bits `0..28` (or `0..10`): CAN arbitration ID
   - `data` (at `+8`): `dlc` payload bytes, zero-padded to the 16-byte record boundary.
+
+> **Timestamps:** The SM2 / SM2 Pro wire protocol does not carry hardware timestamps in `0x1C`, `0x1D`, or `0xFE` records. The vendor J2534 driver assigns host timestamps (`timeGetTime() * 1000` in microseconds) when enqueuing received messages.
 
 ### `0x0A` -- Legacy Classic CAN Exchange
 
@@ -339,7 +341,7 @@ Exposed by `sm2lib.dll` (`sm2lib_1105`) for single-transaction hardware ISO-TP (
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
 | `0x00` | 1 | `uint8` | `flags` (bit 0 `0x01`: extended addressing; bit 1 `0x02`: wait for RX response PDU) |
-| `0x01` | 4 | `uint32 LE` | `tx_can_id` (bit 31 = 29-bit ID; bit 29 = RTR) |
+| `0x01` | 4 | `uint32 LE` | `tx_can_id` (bit 31 = 29-bit ID; bit 29 = `SW_CAN_HV_TX`) |
 | `0x05` | 1 | `uint8` | `tx_ext_addr` |
 | `0x06` | 4 | `uint32 LE` | `rx_can_id` (bit 31 = 29-bit ID) |
 | `0x0A` | 1 | `uint8` | `rx_ext_addr` |
@@ -364,10 +366,10 @@ Exposed by `sm2lib.dll` (`sm2lib_1105`) for single-transaction hardware ISO-TP (
   - `offset 0..19`: 20-byte FIFO status block
   - `offset 20..`: `uint16 LE` RX words:
     - `word & 0x8000 != 0`: received data byte = `word & 0xFF`
-    - `word & 0x4000 != 0`: inter-message gap (`P1_MAX` expired -> end of K-Line frame)
-    - `word & 0x2000 != 0`: UART framing / parity error
-    - `word & 0x1000 != 0`: break / sync / TX echo marker
-    - `word & 0x0800 != 0`: line status / idle marker
+    - `word & 0x1000 != 0`: inter-message gap (`P1_MAX` expired -> flush accumulated K-Line frame)
+    - `word & 0x4000 != 0`: K-Line `RX_BREAK` condition (J2534 `RxStatus = 0x0004`, zero-length event)
+    - `word & 0x2000 != 0`: UART framing / error flag (suppressed by `smj2534.dll`)
+    - `word & 0x0800 != 0`: auxiliary line status marker (ignored by ISO 9141 / ISO 14230 channels)
 
 ### `0x04` -- K-Line 5-Baud Init (`FIVE_BAUD_INIT`)
 
@@ -406,3 +408,41 @@ Exposed by `sm2lib.dll` (`sm2lib_1105`) for single-transaction hardware ISO-TP (
   - `offset 0..1` (`uint16 LE`): `max_rx_bytes`
   - `offset 2..`: `tx_msg`
 - **Response (`status=0x00`):** raw ECU response bytes (empty -> `SMSTATUS_NO_RESPONSE`). When `no_checksum=False`, the last byte is verified against `sum(resp[:-1]) & 0xFF` and stripped by the host.
+
+### `0x13` -- Extended 5-Baud Init (`KLINE_FIVE_BAUD_INIT_V2`, `sm2lib_119`)
+
+- **Request (19 bytes):**
+  - `offset 0` (`uint8`): `target_address`
+  - `offset 1` (`uint8`): `bit_count`
+  - `offset 2..5` (`uint32 LE`): `flags` (bit 0, bit 1 = auto-baud)
+  - `offset 6` (`uint8`): `reserved`
+  - `offset 7..18` (`6 x uint16 LE`): timing parameters (defaults: `10, 400, 200, 200, 1, 1000`)
+- **Response (`status=0x00`):** `[kb1:1][kb2:1][detected_baudrate:u32 LE][extra_len:1][extra_bytes...]`
+
+## 9. Known Gaps, Unverified Hardware Details, and Out-of-Scope Features
+
+This specification was derived from static reverse engineering of `sm2lib.dll` and `smj2534.dll` (v1.0.0.124). The following items are explicitly noted as unverified on physical hardware or intentionally outside the scope of this driver:
+
+### Unverified on Physical SM2 Pro Hardware (`smusb.sys` Absent)
+
+- **USB lower layer (`smusb.sys`):** The Windows kernel USB driver binary (`smusb.sys`) was not analyzed. While `sm2lib.dll` issues raw bulk writes (`0x222005`), bulk reads (`0x22200A`), and pipe resets (`0x22200E`) to `\\.\SmUsb000`, it has not yet been verified on a live SM2 Pro whether `smusb.sys` sends any vendor-specific USB `CONTROL` setup packet during open/reset, or whether a Zero-Length Packet (ZLP) is required when a host bulk write is an exact multiple of `wMaxPacketSize` (64 bytes).
+- **Live ECU validation:** All framing, ISO-TP, K-Line, pin mux, and Vprog behavior has been verified against offline unit tests and an in-memory protocol emulator; live bench/vehicle verification on physical SM2 Pro hardware is pending.
+
+### Partially Decoded Fields in Implemented Commands
+
+- **`0x50` global prefix:** `global_mode` (`0..2`), `kline_pullup_mode` (`0..3` -- exact resistor/voltage values), `aux_pin0` / `aux_pin1` (`0..18`), and the exact hardware effect of `global_flags` bit 2 (`0x04`, related to the `Can6_14ResistorMode` 120-ohm termination setting).
+- **CAN controller config:** `CanBusHeader.flags` bit 1 (`0x02`), exact MCU units for `tx_timeout_param` / `rx_timeout_param` / `extra_timeout_param` (J2534 uses `10, 10, 0`), and `CanFilter.rx_extra_param` (`0x3A`).
+- **`0x1C` / `0xFE` unused flag bits:** `word0` flag bits `0x01`, `0x04`, `0x08`, `0x10` and upper bits `word0[18..31]` are not consumed by `smj2534.dll` and have not been mapped to firmware states.
+- **CAN-FD ISO-TP TX:** `Sm2IsoTpChannel` supports ISO 15765-2:2016 CAN-FD SF and 32-bit FF decoding on RX, while TX segmentation currently emits classic 8-byte ISO-TP frames (up to 4095 bytes).
+- **Synchronous `0x0B` edge cases:** Functional addressing (`primary_tx_id != tx_id`) and MCU-side `NRC 0x78` handling inside `0x0B` have not been tested against adapter firmware.
+- **`0x83` extended tail (`0x12..0x41`):** Three 16-byte blocks are preserved in `DeviceInfo.raw_payload` without field-level decoding.
+- **Rare `SMSTATUS` codes:** Codes outside the explicit `sm2lib.dll` / `smj2534.dll` mappings (`0x11..0x15`, `0x17`, `0x19`, `0x1B..0x20`, `>0x21`) are surfaced as raw integer codes in `Sm2StatusError`.
+
+### Intentionally Out of Scope
+
+- **Scanmatik 3 (`PID 0x0002`):** Uses a different encapsulated USB host-driver envelope (`\\.\SmUsb_PID_0002_NNN`).
+- **Non-USB transports:** Bluetooth RFCOMM, Wi-Fi Direct (`DIRECT-SCANMATIK-#`), and virtual COM-port discovery/auth.
+- **J1850 VPW / PWM (`0x09`, `0x1E`):** Config block (`0x50` offset `0x2C`, 45 bytes) is zero-filled; `0xFE` TLV `0x02` is parsed only as raw 15-byte records.
+- **DoIP / ISO 13400-3 (`ChannelNDIS`, `0x29`):** Only the 3-byte `0x50` offset `0x75` config tail is documented.
+- **Legacy K-Line opcodes (`0x01`, `0x02`, `0x03`, `0x05`, `0x06`, `0x07`, `0x0D`):** Superseded by J2534 `0x04`, `0x08`/`0x10`, and `0x1D`.
+- **Adapter maintenance / bootloader / OTP commands:** Firmware flashing (`0x80..0x82`, `0x8B`), `0x85` OTP write, `0x30` settings, and protected `.reloc` blocks in `smj2534.dll`.

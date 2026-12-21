@@ -84,7 +84,7 @@ def decode_suart_shuttle_response(payload: bytes) -> tuple[FifoStatus, list[int]
 
 
 def extract_suart_messages(words: Iterable[int]) -> tuple[list[bytes], bytearray]:
-    """Split a stream of 16-bit SUART RX words into complete frames using ``0x4000`` gaps."""
+    """Split a stream of 16-bit SUART RX words into complete frames using ``0x1000`` gaps."""
     messages: list[bytes] = []
     current = bytearray()
     for word in words:

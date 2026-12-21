@@ -278,7 +278,7 @@ class TestCanShuttleAndAsyncEvents:
             arbitration_id=0x18DA10F1,
             data=b"\xaa\xbb\xcc",
             is_extended_id=True,
-            is_remote_frame=True,
+            sw_can_hv_tx=True,
         )
         f_fd = Sm2CanFrame(
             arbitration_id=0x123,
@@ -287,6 +287,18 @@ class TestCanShuttleAndAsyncEvents:
             bitrate_switch=True,
             error_state_indicator=True,
         )
+
+        # Verify exact wire bit positions: FD_BRS=0x20, FD_FORMAT=0x40, FD_ESI=0x80
+        fd_brs_rec = encode_can_frame_record(
+            Sm2CanFrame(arbitration_id=0x123, data=bytes(12), is_fd=True, bitrate_switch=True)
+        )
+        assert fd_brs_rec[1] == (0x40 | 0x20)
+        fd_esi_rec = encode_can_frame_record(
+            Sm2CanFrame(
+                arbitration_id=0x123, data=bytes(12), is_fd=True, error_state_indicator=True
+            )
+        )
+        assert fd_esi_rec[1] == (0x40 | 0x80)
 
         req = encode_can_shuttle_request(1, [f_std, f_ext, f_fd], max_rx_frames=100)
         assert req[:3] == struct.pack("<BH", 1, 100)
@@ -298,7 +310,7 @@ class TestCanShuttleAndAsyncEvents:
         assert decoded[0].data == f_std.data
         assert decoded[1].arbitration_id == 0x18DA10F1
         assert decoded[1].is_extended_id
-        assert decoded[1].is_remote_frame
+        assert decoded[1].sw_can_hv_tx
         assert decoded[2].is_fd
         assert decoded[2].bitrate_switch
         assert decoded[2].error_state_indicator
@@ -372,8 +384,9 @@ class TestIsoTp0x0BAndKlineCodecs:
         assert req[:4] == struct.pack("<BBH", 0, 0, 128)
         assert req[4:] == struct.pack("<2H", 0x8081, 0x8010)
 
+        # 0x1000 is P1_MAX end-of-message gap; 0x4000 is RX_BREAK (ignored for frame split)
         msgs, partial = extract_suart_messages(
-            [0x8083, 0x80F1, 0x8010, 0x80C1, 0x4000, 0x80AA, 0x80BB]
+            [0x8083, 0x80F1, 0x8010, 0x80C1, 0x1000, 0x4000, 0x80AA, 0x80BB]
         )
         assert msgs == [b"\x83\xf1\x10\xc1"]
         assert bytes(partial) == b"\xaa\xbb"

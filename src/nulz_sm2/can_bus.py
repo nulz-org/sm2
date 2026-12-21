@@ -72,7 +72,7 @@ def _sm2_frame_to_message(
         timestamp=frame.timestamp_s,
         arbitration_id=frame.arbitration_id,
         is_extended_id=frame.is_extended_id,
-        is_remote_frame=frame.is_remote_frame,
+        is_remote_frame=False,
         is_fd=frame.is_fd,
         bitrate_switch=frame.bitrate_switch,
         error_state_indicator=frame.error_state_indicator,
@@ -86,11 +86,12 @@ def _sm2_frame_to_message(
 def _message_to_sm2_frame(msg: Sm2CanFrame | CanMessageLike, *, bus_idx: int) -> Sm2CanFrame:
     if isinstance(msg, Sm2CanFrame):
         return msg
+    if getattr(msg, "is_remote_frame", False):
+        raise Sm2InvalidParameterError("SM2 wire protocol does not support CAN RTR frames")
     return Sm2CanFrame(
         arbitration_id=int(msg.arbitration_id),
         data=bytes(msg.data),
         is_extended_id=bool(getattr(msg, "is_extended_id", False)),
-        is_remote_frame=bool(getattr(msg, "is_remote_frame", False)),
         is_fd=bool(getattr(msg, "is_fd", False)),
         bitrate_switch=bool(getattr(msg, "bitrate_switch", False)),
         error_state_indicator=bool(getattr(msg, "error_state_indicator", False)),
