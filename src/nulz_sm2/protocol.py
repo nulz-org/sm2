@@ -159,7 +159,6 @@ class FiveBaudFlags(IntFlag):
 _HEADER_STRUCT = struct.Struct("<BHB")
 _FIFO_STATUS_STRUCT = struct.Struct("<10H")
 _VOLTAGES_STRUCT = struct.Struct("<HH")
-_FIVE_BAUD_REQ_STRUCT = struct.Struct("<IBBBHHHHHH")
 _ISOTP_REQ_HEADER_STRUCT = struct.Struct("<BIBIBI")
 
 
@@ -483,14 +482,14 @@ def decode_can_frame_records(
         dlc = int(word0) & 0xFF
         flags = (int(word0) >> 8) & 0xFF
         bus_idx = ((int(word0) >> 16) & 0x03) if read_bus_from_header else default_bus_idx
+        if dlc > 64:
+            raise Sm2ProtocolError(f"invalid CAN shuttle dlc {dlc}")
         record_len = can_frame_block_count(dlc) * 16
         if pos + record_len > end:
             raise Sm2ProtocolError(
                 f"truncated CAN shuttle record: need {record_len} bytes at offset {pos}, "
                 f"have {end - pos}"
             )
-        if dlc > record_len - 8:
-            raise Sm2ProtocolError(f"invalid CAN shuttle dlc {dlc}")
         arb_id, is_ext, is_status_ev = decode_wire_can_id(int(wire_id))
         frames.append(
             Sm2CanFrame(

@@ -326,14 +326,13 @@ class Sm2Device:
         """Execute one ``0x1C`` CAN shuttle exchange and merge any buffered ``0xFE`` RX frames."""
         req = encode_can_shuttle_request(bus_idx, tx_frames, max_rx_frames=max_rx_frames)
         with self._lock:
-            buffered = self.transport.drain_can_rx(bus_idx, max_frames=max_rx_frames)
             resp = self.transport.transact(Opcode.CAN_SHUTTLE, req, timeout_s=timeout_s)
             status, rx_frames = decode_can_shuttle_response(
                 resp, bus_idx=bus_idx, timestamp_s=self._wall_clock()
             )
             self.last_fifo_status = status
-            extra = self.transport.drain_can_rx(bus_idx)
-            return status, buffered + extra + rx_frames
+            buffered = self.transport.drain_can_rx(bus_idx)
+            return status, buffered + rx_frames
 
     def send_can_frames(
         self,
@@ -485,6 +484,7 @@ class Sm2Device:
             pad_byte=pad_byte,
             ext_addr=ext_addr,
             mode="j2534_hw_fc",
+            n_cr_timeout_s=max(0.05, float(n_cr_ms) / 1000.0),
             clock=self._clock,
             sleep=self._sleep,
         )
@@ -557,12 +557,11 @@ class Sm2Device:
         """Execute one ``0x1D`` SUART shuttle exchange and merge any buffered ``0xFE`` RX words."""
         req = encode_suart_shuttle_request(tx_words, max_rx_words=max_rx_words)
         with self._lock:
-            buffered = self.transport.drain_suart_rx(max_words=max_rx_words)
             resp = self.transport.transact(Opcode.SUART_SHUTTLE, req, timeout_s=timeout_s)
             status, words = decode_suart_shuttle_response(resp)
             self.last_fifo_status = status
-            extra = self.transport.drain_suart_rx()
-            return status, buffered + extra + words
+            buffered = self.transport.drain_suart_rx()
+            return status, buffered + words
 
     def kline_five_baud_init(
         self,

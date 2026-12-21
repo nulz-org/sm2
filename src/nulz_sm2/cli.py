@@ -7,6 +7,7 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
+import usb.core
 import usb.util
 
 from nulz_sm2.device import Sm2Device
@@ -34,10 +35,11 @@ def _cmd_list() -> int:
         return 1
     for idx, dev in enumerate(devices):
         serial = ""
-        try:
-            serial = str(usb.util.get_string(dev, dev.iSerialNumber) or "")
-        except (OSError, ValueError, NotImplementedError, Exception):  # noqa: BLE001
-            serial = ""
+        if getattr(dev, "iSerialNumber", 0):
+            try:
+                serial = str(usb.util.get_string(dev, dev.iSerialNumber) or "")
+            except (usb.core.USBError, OSError, ValueError, NotImplementedError):
+                serial = ""
         bus = getattr(dev, "bus", None)
         addr = getattr(dev, "address", None)
         sys.stdout.write(f"[{idx}] bus={bus} address={addr} serial={serial or '<unavailable>'}\n")
