@@ -63,6 +63,7 @@ from nulz_sm2.protocol import (
     decode_voltage_reading,
     encode_can_shuttle_request,
     encode_isotp_exchange_request,
+    encode_wire_can_id,
 )
 from nulz_sm2.transport import Sm2Transport, Sm2UsbTransport
 
@@ -135,14 +136,7 @@ class Sm2Device:
                 return
             self._closed = True
             with contextlib.suppress(Sm2Error):
-                if (
-                    self.config.vprog.vprog_pin_mask
-                    or self.config.vprog.vgnd_pin_mask
-                    or self.config.can0.enabled
-                    or self.config.can1.enabled
-                    or self.config.can2.enabled
-                    or self.config.suart.enabled
-                ):
+                if self.config != AdapterConfig():
                     self.config = AdapterConfig()
                     self.commit_config()
             self.transport.close()
@@ -382,7 +376,7 @@ class Sm2Device:
         deadline = self._clock() + max(0.0, float(timeout_s))
         while True:
             _status, frames = self.can_shuttle(
-                bus_idx, (), max_rx_frames=max_frames, timeout_s=max(0.2, timeout_s)
+                bus_idx, (), max_rx_frames=max_frames, timeout_s=max(0.5, timeout_s)
             )
             if frames:
                 return frames
@@ -444,7 +438,16 @@ class Sm2Device:
         wft_max: int = 0,
     ) -> Sm2IsoTpChannel:
         """Configure a CAN bus for hardware-assisted ISO-TP and return an ``Sm2IsoTpChannel``."""
+        if mode not in ("j2534_hw_fc", "sync_0b"):
+            raise Sm2InvalidParameterError(
+                f"invalid ISO-TP mode {mode!r}; expected 'j2534_hw_fc' or 'sync_0b'"
+            )
         if mode == "sync_0b":
+            if n_bs_ms < 1 or n_cr_ms < 1:
+                raise Sm2InvalidParameterError(
+                    f"invalid ISO-TP timing ms: n_bs={n_bs_ms}, n_cr={n_cr_ms}"
+                )
+            encode_wire_can_id(tx_id, is_extended_id=is_extended_id)
             sync_bus, _sync_mux = resolve_can_pin_mux(pins, bus_idx=bus_idx)
             if sync_bus != 0:
                 raise Sm2InvalidParameterError(
@@ -558,6 +561,10 @@ class Sm2Device:
         timeout_s: float = 2.0,
     ) -> Sm2KLineChannel:
         """Enable and configure the SUART/K-Line interface and return an ``Sm2KLineChannel``."""
+        if parity not in ("none", "odd", "even"):
+            raise Sm2InvalidParameterError(
+                f"invalid K-Line parity {parity!r}; expected 'none', 'odd', or 'even'"
+            )
         flags = SuartFlags.NONE
         if remap_6_14_to_can and k_pin == 6 and l_pin == 14:
             flags |= SuartFlags.REMAP_6_14_TO_CAN

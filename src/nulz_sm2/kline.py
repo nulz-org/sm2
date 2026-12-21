@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 _FIVE_BAUD_REQ_STRUCT = struct.Struct("<IBBBHHHHHH")
+SUART_MAX_SHUTTLE_TX_WORDS = (MAX_PAYLOAD_SIZE - 4) // 2
 
 
 def kline_checksum(data: bytes) -> int:
@@ -60,10 +61,9 @@ def encode_suart_shuttle_request(
     flags: int = 0,
 ) -> bytes:
     """Encode the payload of ``0x1D`` (``SUART_SHUTTLE``)."""
-    max_words = (MAX_PAYLOAD_SIZE - 4) // 2
-    if len(tx_words) > max_words:
+    if len(tx_words) > SUART_MAX_SHUTTLE_TX_WORDS:
         raise Sm2InvalidParameterError(
-            f"SUART TX word count {len(tx_words)} exceeds maximum {max_words}"
+            f"SUART TX word count {len(tx_words)} exceeds maximum {SUART_MAX_SHUTTLE_TX_WORDS}"
         )
     max_rx = max(0, min(0xFFFF, int(max_rx_words)))
     header = struct.pack("<BBH", flags & 0xFF, 0, max_rx)

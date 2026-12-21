@@ -489,7 +489,7 @@ class Sm2UsbTransport:
         """Execute one synchronous SM2 command transaction (``FUN_1000a440``)."""
         op = int(opcode) & 0xFF
         if op in (Opcode.ASYNC_CONTINUE, Opcode.ASYNC_EVENT):
-            raise ValueError(f"reserved opcode 0x{op:02X} cannot be sent directly")
+            raise Sm2InvalidParameterError(f"reserved opcode 0x{op:02X} cannot be sent directly")
 
         req_frame = encode_packet(op, payload)
 

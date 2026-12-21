@@ -114,7 +114,10 @@ def _cmd_can_dump(args: argparse.Namespace) -> int:
                     )
                     seen += 1
                     if args.count > 0 and seen >= args.count:
+                        sys.stdout.flush()
                         return 0
+                if frames:
+                    sys.stdout.flush()
         except KeyboardInterrupt:
             pass
     return 0
