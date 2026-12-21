@@ -14,8 +14,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - name: Verify tag matches package version
+        shell: bash
+        run: |
+          pkg_ver="$(uv run --python 3.11 python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          expected="v${pkg_ver}"
+          if [[ "${GITHUB_REF_NAME}" != "${expected}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match pyproject.toml version ${pkg_ver}" >&2
+            exit 1
+          fi
       - name: Run pytest
-        run: uv run --python 3.11 --with pytest pytest
+        run: uv run --python 3.11 --with pytest --with python-can pytest
       - name: Build wheel and sdist
         run: uv build
       - name: Compute SHA256SUMS

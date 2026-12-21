@@ -7,7 +7,7 @@ Protocol specification: [`PROTOCOL.md`](PROTOCOL.md).
 ## Capabilities
 
 - **User-space USB transport (`nulz_sm2.transport`):** direct `libusb` Bulk OUT/IN transport (`VID 0x20A2`, `PID 0x0001`), automatic bulk endpoint and `wMaxPacketSize` discovery, `0x86` echo sync with pipe recovery, and `0xFD`/`0xFC`/`0xFE` async event handling. Note: SM2 Pro requires external 12V power on OBD pin 16 to boot its application firmware.
-- **Raw CAN / CAN-FD and `python-can` plugin (`nulz_sm2.can_bus`):** streaming CAN and CAN-FD via `0x1C` (`CAN_SHUTTLE_J2534`), hardware acceptance filters (`PASS`/`BLOCK`), pin multiplexer routing (`6/14`, `3/11`, `13/12`, `12/13`, SW-CAN pin `1`), and registered `python-can` interface entry point (`interface="sm2"`).
+- **Raw CAN / CAN-FD and `python-can` plugin (`nulz_sm2.can_bus`):** streaming CAN and CAN-FD via `0x1C` (`CAN_SHUTTLE_J2534`), hardware acceptance filters (`PASS`/`BLOCK`), pin multiplexer routing (`6/14`, `3/11`, `13/12`, `12/13`, SW-CAN pin `1`), optional internal 120-ohm termination on pins `6/14`, and registered `python-can` interface entry point (`interface="sm2"`).
 - **Hardware ISO-TP (`nulz_sm2.device`, `nulz_sm2.channels`):**
   - **MCU Flow-Control offload (`j2534_hw_fc`):** installs a 59-byte `filter_type=2` Flow Control rule in `0x50`–`0x52` so the SM2 Pro MCU handles real-time `30 BS STmin` turnarounds and CF pacing while the host handles SF/FF/CF PDU framing and `NRC 0x78` `ResponsePending`.
   - **Synchronous on-chip ISO-TP (`sync_0b`):** single-call PDU exchange (up to 4095 bytes) via opcode `0x0B`.
@@ -45,7 +45,16 @@ with Sm2Device.open() as sm2:
 # python-can plugin interface (when python-can is installed)
 import can
 
-bus = can.Bus(interface="sm2", channel=0, bitrate=500_000, pins=(6, 14))
+bus = can.Bus(interface="sm2", channel=0, bitrate=500_000, pins=(6, 14), termination_120_ohm=True)
+```
+
+## CLI smoke-test utility
+
+```sh
+nulz-sm2 list
+nulz-sm2 info
+nulz-sm2 vbatt
+nulz-sm2 can-dump --bitrate 500000 --pins 6,14 --listen-only --duration 5
 ```
 
 ## License

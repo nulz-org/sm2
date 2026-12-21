@@ -22,10 +22,13 @@ from nulz_sm2.kline import (
     verify_and_strip_kline_checksum,
 )
 from nulz_sm2.protocol import (
+    CAN_MAX_SHUTTLE_TX_BLOCKS,
+    CanStatusEventType,
     FifoClearMask,
     FiveBaudFlags,
     Sm2CanFrame,
     SuartWordFlag,
+    can_frame_block_count,
 )
 
 if TYPE_CHECKING:
@@ -148,10 +151,31 @@ class Sm2IsoTpChannel:
             sn = (sn + 1) & 0x0F
         return frames
 
+    def _handle_status_event(self, frame: Sm2CanFrame) -> None:
+        ev = frame.status_event_type
+        if (
+            ev == CanStatusEventType.ISOTP_TX_ERROR
+            and frame.arbitration_id == self.tx_id
+            and frame.is_extended_id == self.is_extended_id
+        ):
+            raise Sm2ProtocolError(
+                f"adapter reported ISO-TP TX abort/N_Bs error on 0x{self.tx_id:X}"
+            )
+        if ev == CanStatusEventType.ISOTP_RX_ERROR and (
+            frame.arbitration_id == self.rx_id
+            or (self.ext_addr is not None and frame.data and frame.data[0] == self.ext_addr[0])
+        ):
+            raise Sm2TimeoutError(
+                f"adapter reported ISO-TP RX abort/N_Cr error on 0x{self.rx_id:X}"
+            )
+
     def _next_rx_frame(self, deadline: float) -> Sm2CanFrame | None:
         while True:
             while self._rx_queue:
                 frame = self._rx_queue.popleft()
+                if frame.is_status_event:
+                    self._handle_status_event(frame)
+                    continue
                 if (
                     frame.arbitration_id == self.rx_id
                     and frame.is_extended_id == self.is_extended_id
@@ -172,8 +196,26 @@ class Sm2IsoTpChannel:
             )
             self._rx_queue.extend(polled)
 
+    def _take_tx_batch(self, frames: Sequence[Sm2CanFrame], start: int, max_blocks: int) -> int:
+        used = 0
+        idx = start
+        while idx < len(frames):
+            blocks = can_frame_block_count(len(frames[idx].data))
+            if used + blocks > max_blocks:
+                break
+            used += blocks
+            idx += 1
+        return idx
+
+    def _drain_tx_status_events(self, frames: Sequence[Sm2CanFrame]) -> None:
+        for frame in frames:
+            if frame.is_status_event:
+                self._handle_status_event(frame)
+            else:
+                self._rx_queue.append(frame)
+
     def send_pdu(self, pdu: bytes, *, timeout_s: float = 2.0) -> None:
-        """Send one ISO-TP PDU (MCU paces CF frames against ECU FC in ``j2534_hw_fc`` mode)."""
+        """Send one ISO-TP PDU with hardware TX FIFO backpressure (``can_tx_free`` blocks)."""
         if self.mode == "sync_0b":
             self.device.isotp_exchange_sync(
                 tx_id=self.tx_id,
@@ -189,13 +231,35 @@ class Sm2IsoTpChannel:
             return
 
         frames = self._build_tx_frames(pdu)
-        batch_size = 128
-        for idx in range(0, len(frames), batch_size):
-            rx = self.device.send_can_frames(
-                self.bus_idx, frames[idx : idx + batch_size], timeout_s=timeout_s
+        deadline = self._clock() + max(0.1, float(timeout_s))
+        idx = 0
+        while idx < len(frames):
+            needed = can_frame_block_count(len(frames[idx].data))
+            tx_free = self.device.last_fifo_status.can_tx_free(self.bus_idx)
+            if tx_free < needed:
+                rem = deadline - self._clock()
+                if rem <= 0.0:
+                    raise Sm2TimeoutError(
+                        f"ISO-TP TX FIFO full on CAN{self.bus_idx} "
+                        f"(need {needed} blocks, have {tx_free})"
+                    )
+                status, rx = self.device.can_shuttle(
+                    self.bus_idx, (), max_rx_frames=256, timeout_s=min(rem, 0.2)
+                )
+                self._drain_tx_status_events(rx)
+                tx_free = status.can_tx_free(self.bus_idx)
+                if tx_free < needed:
+                    self._sleep(min(0.002, max(0.0, deadline - self._clock())))
+                    continue
+
+            budget = min(CAN_MAX_SHUTTLE_TX_BLOCKS, tx_free)
+            end = self._take_tx_batch(frames, idx, budget)
+            rem = max(0.05, deadline - self._clock())
+            _status, rx = self.device.can_shuttle(
+                self.bus_idx, frames[idx:end], max_rx_frames=256, timeout_s=rem
             )
-            if rx:
-                self._rx_queue.extend(rx)
+            self._drain_tx_status_events(rx)
+            idx = end
 
     def _decode_sf(self, frame_len: int, data: bytes, raw_frame: bytes) -> bytes:
         if frame_len > 8:
@@ -312,7 +376,7 @@ class Sm2IsoTpChannel:
         deadline = self._clock() + max(0.0, float(timeout_s))
         while True:
             for idx, frame in enumerate(self._rx_queue):
-                if frame.arbitration_id == can_id:
+                if not frame.is_status_event and frame.arbitration_id == can_id:
                     del self._rx_queue[idx]
                     return frame.data
             rem = deadline - self._clock()
@@ -326,6 +390,8 @@ class Sm2IsoTpChannel:
             )
             matched: bytes | None = None
             for frame in polled:
+                if frame.is_status_event:
+                    continue
                 if matched is None and frame.arbitration_id == can_id:
                     matched = frame.data
                 else:

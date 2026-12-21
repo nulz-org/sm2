@@ -43,6 +43,9 @@ dev = [
     "vulture>=2.16",
 ]
 
+[project.scripts]
+nulz-sm2 = "nulz_sm2.cli:main"
+
 [project.entry-points."can.interface"]
 sm2 = "nulz_sm2.can_bus:Sm2CanBus"
 

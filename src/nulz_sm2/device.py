@@ -18,6 +18,7 @@ from nulz_sm2.config import (
     CanFilterType,
     CanPeriodicMessage,
     CanPinMux,
+    GlobalFlags,
     SuartConfig,
     SuartFlags,
     SuartMode,
@@ -70,11 +71,13 @@ class Sm2Device:
         transport: Sm2Transport,
         *,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         auto_init: bool = True,
     ) -> None:
         self.transport = transport
         self._clock = clock
+        self._wall_clock = wall_clock
         self._sleep = sleep
         self._lock = threading.RLock()
         self.config = AdapterConfig()
@@ -161,7 +164,7 @@ class Sm2Device:
             info = self.get_device_info()
             self.init_app()
             if info.supports_async_events:
-                self.config.global_flags |= 0x02
+                self.config.global_flags |= int(GlobalFlags.ASYNC_EVENTS)
             self.commit_config()
             return info
 
@@ -243,6 +246,16 @@ class Sm2Device:
                 candidate.vprog.apply_j2534(pin, VOLTAGE_OFF)
             return self.commit_config(candidate, timeout_s=timeout_s)
 
+    def set_can_termination(self, *, enabled: bool, timeout_s: float = 2.0) -> FifoStatus:
+        """Toggle the internal 120-ohm CAN 6/14 termination resistor (``0x50`` flag ``0x04``)."""
+        with self._lock:
+            candidate = copy.deepcopy(self.config)
+            if enabled:
+                candidate.global_flags |= int(GlobalFlags.CAN_6_14_TERMINATION)
+            else:
+                candidate.global_flags &= ~int(GlobalFlags.CAN_6_14_TERMINATION)
+            return self.commit_config(candidate, timeout_s=timeout_s)
+
     def configure_can(  # noqa: PLR0913
         self,
         *,
@@ -251,6 +264,7 @@ class Sm2Device:
         bus_idx: int | None = None,
         fd_data_bitrate: int = 0,
         listen_only: bool = False,
+        termination_120_ohm: bool | None = None,
         filters: Sequence[CanFilter] | None = None,
         periodic_messages: Sequence[CanPeriodicMessage] = (),
         mode: int = 2,
@@ -278,6 +292,11 @@ class Sm2Device:
         )
         with self._lock:
             candidate = copy.deepcopy(self.config)
+            if termination_120_ohm is not None:
+                if termination_120_ohm:
+                    candidate.global_flags |= int(GlobalFlags.CAN_6_14_TERMINATION)
+                else:
+                    candidate.global_flags &= ~int(GlobalFlags.CAN_6_14_TERMINATION)
             if resolved_bus == 0:
                 candidate.can0 = bus_cfg
             elif resolved_bus == 1:
@@ -310,7 +329,7 @@ class Sm2Device:
             buffered = self.transport.drain_can_rx(bus_idx, max_frames=max_rx_frames)
             resp = self.transport.transact(Opcode.CAN_SHUTTLE, req, timeout_s=timeout_s)
             status, rx_frames = decode_can_shuttle_response(
-                resp, bus_idx=bus_idx, timestamp_s=time.time()
+                resp, bus_idx=bus_idx, timestamp_s=self._wall_clock()
             )
             self.last_fifo_status = status
             extra = self.transport.drain_can_rx(bus_idx)
@@ -393,6 +412,7 @@ class Sm2Device:
         rx_bs: int = 0,
         rx_stmin: int = 0,
         ext_addr: tuple[int, int] | None = None,
+        termination_120_ohm: bool | None = None,
         mode: Literal["j2534_hw_fc", "sync_0b"] = "j2534_hw_fc",
         extra_pass_ids: Sequence[int] = (),
         n_bs_ms: int = 1000,
@@ -405,6 +425,7 @@ class Sm2Device:
                 bitrate=bitrate,
                 pins=pins,
                 bus_idx=bus_idx,
+                termination_120_ohm=termination_120_ohm,
                 mode=0,
                 filters=[],
             )
@@ -450,6 +471,7 @@ class Sm2Device:
             bitrate=bitrate,
             pins=pins,
             bus_idx=bus_idx,
+            termination_120_ohm=termination_120_ohm,
             mode=2,
             filters=filters,
         )
