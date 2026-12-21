@@ -193,6 +193,8 @@ class TestConfigPackets0x50To0x52:
             rx_stmin=0,
             n_bs_ms=1000,
             n_cr_ms=1000,
+            n_cs_ms=25,
+            n_br_ms=40,
             wft_max=10,
         )
         raw_flt = fc_filter.encode()
@@ -208,15 +210,20 @@ class TestConfigPackets0x50To0x52:
         assert iso_flags & IsoTpFilterFlags.FRAME_PAD
         assert iso_flags & IsoTpFilterFlags.OVERRIDE_RX_BS
         assert iso_flags & IsoTpFilterFlags.OVERRIDE_RX_STMIN
-        # Verify 59-byte Flow Control filter timing & pad offsets against FUN_10037e10:
-        # +0x14=N_As, +0x18=N_Bs, +0x1C=N_Br(0), +0x22=0xFF, +0x23=N_Ar, +0x27=N_Cr,
-        # +0x2B=N_Cs(0), +0x2F=wft_timeout, +0x3A=pad_byte
-        n_as, n_bs, n_br = struct.unpack_from("<III", raw_flt, 0x14)
-        assert (n_as, n_bs, n_br) == (1_000_000, 1_000_000, 0)
+        # Verify 59-byte Flow Control filter timing & pad offsets against FUN_10037e10 + silicon:
+        # +0x14=N_As, +0x18=N_Bs, +0x1C=N_Cs, +0x22=0xFF, +0x23=N_Ar, +0x27=N_Cr,
+        # +0x2B=N_Br, +0x2F=wft_timeout, +0x3A=pad_byte
+        n_as, n_bs, n_cs = struct.unpack_from("<III", raw_flt, 0x14)
+        assert (n_as, n_bs, n_cs) == (1_000_000, 1_000_000, 25_000)
         assert raw_flt[0x22] == 0xFF
-        n_ar, n_cr, n_cs, wft_to = struct.unpack_from("<IIII", raw_flt, 0x23)
-        assert (n_ar, n_cr, n_cs, wft_to) == (1_000_000, 1_000_000, 0, 333_333)
+        n_ar, n_cr, n_br, wft_to = struct.unpack_from("<IIII", raw_flt, 0x23)
+        assert (n_ar, n_cr, n_br, wft_to) == (1_000_000, 1_000_000, 40_000, 333_333)
         assert raw_flt[0x3A] == 0x00
+
+        with pytest.raises(Sm2InvalidParameterError, match="ISO-TP timing"):
+            CanFilter.flow_control(rx_id=0x7E8, tx_id=0x7E0, n_bs_ms=0)
+        with pytest.raises(Sm2InvalidParameterError, match="16-bit range"):
+            VprogConfig(vprog_mv=12000, vprog_pin_mask=0x10000).validate()
 
         cfg = AdapterConfig(
             can0=CanBusConfig(

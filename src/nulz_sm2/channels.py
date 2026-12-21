@@ -221,6 +221,18 @@ class Sm2IsoTpChannel:
             else:
                 self._rx_queue.append(frame)
 
+    def _sync_0b_usb_timeout(self, timeout_s: float, *, include_rx: bool) -> float:
+        # Ensure USB Bulk IN waits longer than the MCU's configured 0x0B timeout so a
+        # delayed no-response reply cannot remain unread on the half-duplex pipe.
+        can0 = self.device.config.can0
+        mcu_ms = (
+            max(can0.tx_timeout_param, can0.rx_timeout_param)
+            if include_rx
+            else can0.tx_timeout_param
+        )
+        floor_s = max(self.n_cr_timeout_s if include_rx else 0.0, mcu_ms / 1000.0) + 0.5
+        return max(float(timeout_s), floor_s)
+
     def send_pdu(self, pdu: bytes, *, timeout_s: float = 2.0) -> None:
         """Send one ISO-TP PDU with hardware TX FIFO backpressure (``can_tx_free`` blocks)."""
         if self.mode == "sync_0b":
@@ -233,7 +245,7 @@ class Sm2IsoTpChannel:
                 rx_ext_addr=self.ext_addr[0] if self.ext_addr else 0,
                 extended_addressing=self.ext_addr is not None,
                 wait_for_response=False,
-                timeout_s=timeout_s,
+                timeout_s=self._sync_0b_usb_timeout(timeout_s, include_rx=False),
             )
             return
 
@@ -369,7 +381,7 @@ class Sm2IsoTpChannel:
                 rx_ext_addr=self.ext_addr[0] if self.ext_addr else 0,
                 extended_addressing=self.ext_addr is not None,
                 wait_for_response=True,
-                timeout_s=timeout_s,
+                timeout_s=self._sync_0b_usb_timeout(timeout_s, include_rx=True),
             )
 
         self.send_pdu(pdu, timeout_s=timeout_s)

@@ -171,6 +171,14 @@ class VprogConfig:
             raise Sm2InvalidParameterError(
                 f"vprog_mv {self.vprog_mv} out of range 0..{VPROG_MAX_MV}"
             )
+        if not (0 <= self.vprog_pin_mask <= 0xFFFF):
+            raise Sm2InvalidParameterError(
+                f"vprog_pin_mask 0x{self.vprog_pin_mask:X} out of 16-bit range"
+            )
+        if not (0 <= self.vgnd_pin_mask <= 0xFFFF):
+            raise Sm2InvalidParameterError(
+                f"vgnd_pin_mask 0x{self.vgnd_pin_mask:X} out of 16-bit range"
+            )
         if self.vprog_pin_mask & VPROG_FORBIDDEN_MASK:
             raise Sm2InvalidParameterError(
                 f"vprog_pin_mask 0x{self.vprog_pin_mask:04X} sets unsupported pins "
@@ -462,6 +470,11 @@ class CanFilter:
             mask_ea = 0xFF
             pat_ea = ext_addr[0] & 0xFF
             fc_ea = ext_addr[1] & 0xFF
+        if n_bs_ms < 1 or n_cr_ms < 1 or n_br_ms < 0 or n_cs_ms < 0:
+            raise Sm2InvalidParameterError(
+                f"invalid ISO-TP timing ms: n_bs={n_bs_ms}, n_cr={n_cr_ms}, "
+                f"n_br={n_br_ms}, n_cs={n_cs_ms}"
+            )
         return cls(
             filter_type=CanFilterType.FLOW_CONTROL,
             mask_id=mask,
@@ -537,11 +550,23 @@ class CanFilter:
         if self.rx_stmin is not None:
             flags |= int(IsoTpFilterFlags.OVERRIDE_RX_STMIN)
             rx_stmin_val = self.rx_stmin & 0xFF
+        for name, val in (
+            ("n_as_us", self.n_as_us),
+            ("n_bs_us", self.n_bs_us),
+            ("n_cs_us", self.n_cs_us),
+            ("n_ar_us", self.n_ar_us),
+            ("n_cr_us", self.n_cr_us),
+            ("n_br_us", self.n_br_us),
+            ("max_rx_pdu_size", self.max_rx_pdu_size),
+        ):
+            if not (0 <= val <= 0xFFFFFFFF):
+                raise Sm2InvalidParameterError(f"CanFilter {name}={val} out of uint32 range")
         wft_timeout = max(self.n_ar_us // 3, 1000)
 
         # Exact byte layout verified from smj2534.dll FUN_10037e10 and physical SM2 Pro silicon:
-        # +0x14=N_As, +0x18=N_Bs, +0x1C=N_Br (FC TX delay, default 0), +0x22=0xFF,
-        # +0x23=N_Ar, +0x27=N_Cr, +0x2B=N_Cs (CF TX delay, default 0),
+        # TX block: +0x14=N_As, +0x18=N_Bs, +0x1C=N_Cs (inter-CF TX delay, default 0, param 0x30),
+        # +0x20=tx_bs, +0x21=tx_stmin; +0x22=0xFF;
+        # RX block: +0x23=N_Ar, +0x27=N_Cr, +0x2B=N_Br (FC TX delay, default 0, param 0x2A),
         # +0x2F=wft_timeout, +0x33=max_rx_pdu, +0x37=wft_max, +0x38=rx_bs,
         # +0x39=rx_stmin, +0x3A=pad_byte (ISO15765_PAD_VALUE).
         return _CAN_FILTER_STRUCT.pack(
@@ -555,13 +580,13 @@ class CanFilter:
             flags,
             self.n_as_us,
             self.n_bs_us,
-            self.n_br_us,
+            self.n_cs_us,
             tx_bs_val,
             tx_stmin_val,
             0xFF,
             self.n_ar_us,
             self.n_cr_us,
-            self.n_cs_us,
+            self.n_br_us,
             wft_timeout,
             self.max_rx_pdu_size,
             self.wft_max & 0xFF,

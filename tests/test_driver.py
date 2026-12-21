@@ -60,8 +60,10 @@ class MockSm2UsbFirmware:
         *,
         vbatt_mv: int = 12850,
         chunk_size: int = 64,
+        serial_number: int = 100234,
     ) -> None:
         self.vbatt_mv = vbatt_mv
+        self.serial_number = serial_number
         self.vprog_mv = 0
         self.vprog_pin_mask = 0
         self.vgnd_pin_mask = 0
@@ -189,7 +191,7 @@ class MockSm2UsbFirmware:
             Opcode.ECHO: lambda p: (SmStatus.SUCCESS, p),
             Opcode.GET_DEVICE_INFO: lambda _p: (
                 SmStatus.SUCCESS,
-                struct.pack("<IIIIBB", 100234, 42, 0x0100, 0x1070, 2, 0),
+                struct.pack("<IIIIBB", self.serial_number, 42, 0x0100, 0x1070, 2, 0),
             ),
             Opcode.INIT_APP: lambda _p: (SmStatus.SUCCESS, b""),
             Opcode.READ_VOLTAGES: lambda _p: (
@@ -358,6 +360,24 @@ class TestTransportAndDevice:
         assert len(frames) == 1
         assert frames[0].arbitration_id == 0x456
 
+    def test_open_by_serial_falls_back_to_0x83_when_usb_serial_absent(self, monkeypatch):
+        dev_a = MockSm2UsbFirmware(serial_number=111111)
+        dev_b = MockSm2UsbFirmware(serial_number=222222)
+        closed_devs: list[int] = []
+
+        monkeypatch.setattr("nulz_sm2.transport.find_sm2_usb_devices", lambda **_kw: [dev_a, dev_b])
+        monkeypatch.setattr("nulz_sm2.transport._claim_usb_device", lambda _d: (0, 0x02, 0x81, 64))
+        monkeypatch.setattr("usb.util.release_interface", lambda _d, _i: None)
+        monkeypatch.setattr(
+            "usb.util.dispose_resources", lambda d: closed_devs.append(d.serial_number)
+        )
+
+        tr = Sm2UsbTransport.open(serial="222222", ping_retries=1)
+        assert tr._dev is dev_b
+        assert closed_devs == [111111]
+        tr.close()
+        assert closed_devs == [111111, 222222]
+
 
 class TestCanAndHardwareIsoTp:
     def test_can_bus_multiplexer_and_python_can_api(self):
@@ -431,7 +451,7 @@ class TestCanAndHardwareIsoTp:
         assert fw.sent_can_frames[0][1].data[:4] == b"\x10\x02\x21\x10"
         assert fw.sent_can_frames[0][1].ext_addr_flag
 
-    def test_isotp_sync_0x0b_mode(self):
+    def test_isotp_sync_0x0b_mode(self, monkeypatch):
         fw = MockSm2UsbFirmware()
 
         def _handle_0b(req: bytes) -> bytes:
@@ -440,8 +460,21 @@ class TestCanAndHardwareIsoTp:
 
         fw.isotp_0b_handler = _handle_0b
         dev = _make_device(fw)
-        ch = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, mode="sync_0b")
-        assert ch.request(b"\x21\x10") == b"\x61\x10JK08A"
+        with pytest.raises(Sm2InvalidParameterError, match="CAN0"):
+            dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, pins=(3, 11), mode="sync_0b")
+
+        ch = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, n_cr_ms=3000, mode="sync_0b")
+        seen_timeouts: list[float] = []
+        orig_transact = dev.transport.transact
+
+        def _spy_transact(opcode: int, payload: bytes = b"", *, timeout_s: float = 2.0) -> bytes:
+            if opcode == Opcode.ISOTP_EXCHANGE:
+                seen_timeouts.append(timeout_s)
+            return orig_transact(opcode, payload, timeout_s=timeout_s)
+
+        monkeypatch.setattr(dev.transport, "transact", _spy_transact)
+        assert ch.request(b"\x21\x10", timeout_s=1.0) == b"\x61\x10JK08A"
+        assert seen_timeouts == [pytest.approx(3.5)]
 
     def test_isotp_can_fd_sf_and_32bit_ff_rx(self):
         fw = MockSm2UsbFirmware()
