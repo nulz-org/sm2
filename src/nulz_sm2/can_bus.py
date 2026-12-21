@@ -22,7 +22,7 @@ from nulz_sm2.config import (
     resolve_can_pin_mux,
 )
 from nulz_sm2.device import Sm2Device
-from nulz_sm2.errors import Sm2Error, Sm2InvalidParameterError
+from nulz_sm2.errors import Sm2DisconnectedError, Sm2Error, Sm2InvalidParameterError
 from nulz_sm2.protocol import FifoClearMask, Sm2CanFrame
 
 if TYPE_CHECKING:
@@ -125,7 +125,7 @@ def _sm2_frame_to_message(
 
 def _message_to_sm2_frame(msg: Sm2CanFrame | CanMessageLike, *, bus_idx: int) -> Sm2CanFrame:
     if isinstance(msg, Sm2CanFrame):
-        return msg
+        return msg if msg.bus_idx == bus_idx else dataclasses.replace(msg, bus_idx=bus_idx)
     if getattr(msg, "is_remote_frame", False):
         raise Sm2InvalidParameterError("SM2 wire protocol does not support CAN RTR frames")
     return Sm2CanFrame(
@@ -137,6 +137,19 @@ def _message_to_sm2_frame(msg: Sm2CanFrame | CanMessageLike, *, bus_idx: int) ->
         error_state_indicator=bool(getattr(msg, "error_state_indicator", False)),
         bus_idx=bus_idx,
     )
+
+
+def _open_device_for_channel(channel: int | str, serial: str | None) -> Sm2Device:
+    if serial is not None:
+        return Sm2Device.open(serial=serial)
+    if isinstance(channel, int):
+        if channel >= 100:
+            return Sm2Device.open(serial=str(channel))
+        return Sm2Device.open(index=channel)
+    ch_str = str(channel)
+    if ch_str.isdigit() and int(ch_str) < 100:
+        return Sm2Device.open(index=int(ch_str))
+    return Sm2Device.open(serial=ch_str)
 
 
 class Sm2CanBus(_BusBase):  # type: ignore[misc]
@@ -167,15 +180,7 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
         resolved_bus, _mux = resolve_can_pin_mux(pins, bus_idx=bus_idx)
 
         self._owns_device = device is None
-        if device is None:
-            if serial is not None:
-                self.device = Sm2Device.open(serial=serial)
-            elif isinstance(channel, int) or str(channel).isdigit():
-                self.device = Sm2Device.open(index=int(channel))
-            else:
-                self.device = Sm2Device.open(serial=str(channel))
-        else:
-            self.device = device
+        self.device = _open_device_for_channel(channel, serial) if device is None else device
 
         self._clock = clock
         self._wall_clock = wall_clock
@@ -235,6 +240,8 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
             self._apply_filters(filters)
 
     def send(self, msg: Sm2CanFrame | CanMessageLike, timeout: float | None = None) -> None:
+        if self._is_shutdown:
+            raise Sm2DisconnectedError("SM2 CAN bus is shut down")
         frame = _message_to_sm2_frame(msg, bus_idx=self.bus_idx)
         rx = self.device.send_can_frames(
             self.bus_idx,
@@ -295,10 +302,11 @@ class Sm2CanBus(_BusBase):  # type: ignore[misc]
         if self._is_shutdown:
             return
         self._is_shutdown = True
-        with contextlib.suppress(Sm2Error):
-            self.device.disable_can(self.bus_idx)
         if self._owns_device:
             self.device.close()
+        else:
+            with contextlib.suppress(Sm2Error):
+                self.device.disable_can(self.bus_idx)
         if _BusBase is not object:
             super().shutdown()  # type: ignore[misc]
 

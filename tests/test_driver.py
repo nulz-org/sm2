@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import struct
 from collections import deque
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -22,6 +22,7 @@ from nulz_sm2.config import (
 )
 from nulz_sm2.device import Sm2Device
 from nulz_sm2.errors import (
+    Sm2DisconnectedError,
     Sm2InvalidParameterError,
     Sm2ProtocolError,
     Sm2TimeoutError,
@@ -89,7 +90,9 @@ class MockSm2UsbFirmware:
         self.drop_next_writes = 0
         self.seen_opcodes: list[int] = []
         self.can0_tx_free_override: int | None = None
+        self.suart_tx_free_override: int | None = None
         self.can_shuttle_calls = 0
+        self.suart_shuttle_calls = 0
 
     def clear_halt(self, _ep: int) -> None:
         self.halt_clears += 1
@@ -112,7 +115,9 @@ class MockSm2UsbFirmware:
             can1_rx_queued=len(self.can_rx_queues[1]),
             can2_tx_free=128,
             can2_rx_queued=len(self.can_rx_queues[2]),
-            suart_tx_free=512,
+            suart_tx_free=(
+                self.suart_tx_free_override if self.suart_tx_free_override is not None else 512
+            ),
             suart_rx_queued=len(self.suart_rx_queue),
         )
 
@@ -166,6 +171,7 @@ class MockSm2UsbFirmware:
         return SmStatus.SUCCESS, bytes(out)
 
     def _cmd_suart_shuttle(self, payload: bytes) -> tuple[int, bytes]:
+        self.suart_shuttle_calls += 1
         _flg, _res, max_rx = struct.unpack_from("<BBH", payload, 0)
         tx_count = (len(payload) - 4) // 2
         if tx_count:
@@ -341,6 +347,8 @@ class TestTransportAndDevice:
             _select_usb_device([], index=0, serial=None, bus=1, address=None)
         with pytest.raises(Sm2InvalidParameterError, match="bus and address"):
             _select_usb_device([], index=0, serial=None, bus=None, address=5)
+        with pytest.raises(Sm2InvalidParameterError, match="reserved opcode"):
+            transport.transact(Opcode.ASYNC_CONTINUE)
 
     def test_can_shuttle_preserves_async_rx_on_error(self):
         fw = MockSm2UsbFirmware()
@@ -462,8 +470,14 @@ class TestCanAndHardwareIsoTp:
         dev = _make_device(fw)
         with pytest.raises(Sm2InvalidParameterError, match="CAN0"):
             dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, pins=(3, 11), mode="sync_0b")
+        with pytest.raises(Sm2InvalidParameterError, match="invalid ISO-TP mode"):
+            dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, mode=cast("Any", "bogus"))
+        with pytest.raises(Sm2InvalidParameterError, match="11-bit CAN ID"):
+            dev.open_isotp(tx_id=0x800, rx_id=0x7E8, mode="sync_0b")
 
         ch = dev.open_isotp(tx_id=0x7E0, rx_id=0x7E8, n_cr_ms=3000, mode="sync_0b")
+        with pytest.raises(Sm2InvalidParameterError, match=r"1\.\.4095"):
+            ch.send_pdu(b"")
         seen_timeouts: list[float] = []
         orig_transact = dev.transport.transact
 
@@ -574,6 +588,56 @@ class TestCanAndHardwareIsoTp:
         with pytest.raises(Sm2InvalidParameterError):
             Sm2CanBus(channel=0, bitrate=100, pins=(6, 14))
         assert closed == [True]
+
+    def test_can_bus_numeric_serial_channel_and_termination_reset_on_shutdown(self, monkeypatch):
+        opened_kwargs: list[dict[str, object]] = []
+        fw = MockSm2UsbFirmware()
+        owned_dev = _make_device(fw)
+
+        def _fake_open(_cls, **kw: object) -> Sm2Device:
+            opened_kwargs.append(kw)
+            return owned_dev
+
+        monkeypatch.setattr(Sm2Device, "open", classmethod(_fake_open))
+
+        # Numeric SM2 Pro serial string (e.g. "168892296") must route to serial=, not index=
+        bus = Sm2CanBus(
+            channel="168892296", bitrate=500_000, pins=(6, 14), termination_120_ohm=True
+        )
+        assert opened_kwargs == [{"serial": "168892296"}]
+        assert fw.last_config_50[0x01] & GlobalFlags.CAN_6_14_TERMINATION
+
+        # Owned Sm2CanBus.shutdown() must reset termination in a single 0x50..0x52 commit
+        cfg_before = fw.seen_opcodes.count(Opcode.SET_CONFIG_0)
+        bus.shutdown()
+        assert fw.seen_opcodes.count(Opcode.SET_CONFIG_0) == cfg_before + 1
+        assert fw.last_config_50[0x01] == 0x00
+        with pytest.raises(Sm2DisconnectedError):
+            bus.send(Sm2CanFrame(0x123, b"\x01"))
+
+        # Short numeric channel strings like "0" still select USB device index 0;
+        # large integer channel values (python-can converts numeric strings to int) route to serial=
+        fw2 = MockSm2UsbFirmware()
+        owned_dev2 = _make_device(fw2)
+        monkeypatch.setattr(
+            Sm2Device,
+            "open",
+            classmethod(lambda _cls, **kw: (opened_kwargs.append(kw), owned_dev2)[1]),
+        )
+        bus2 = Sm2CanBus(channel="0", bitrate=500_000, pins=(6, 14))
+        assert opened_kwargs[-1] == {"index": 0}
+        bus2.shutdown()
+
+        fw3 = MockSm2UsbFirmware()
+        owned_dev3 = _make_device(fw3)
+        monkeypatch.setattr(
+            Sm2Device,
+            "open",
+            classmethod(lambda _cls, **kw: (opened_kwargs.append(kw), owned_dev3)[1]),
+        )
+        bus3 = Sm2CanBus(channel=168892296, bitrate=500_000, pins=(6, 14))
+        assert opened_kwargs[-1] == {"serial": "168892296"}
+        bus3.shutdown()
 
     def test_isotp_ncr_propagation_ff_bounds_interruption_and_ext_status(self):
         fw = MockSm2UsbFirmware()
@@ -696,3 +760,35 @@ class TestKLine:
 
         with pytest.raises(Sm2TimeoutError):
             kline.recv(timeout_s=0.01, poll_interval_s=0.0)
+
+    def test_kline_backpressure_validation_and_usb_timeout_floor(self, monkeypatch):
+        fw = MockSm2UsbFirmware()
+        fw.suart_tx_free_override = 4  # force multi-shuttle TX chunking
+        dev = _make_device(fw)
+        with pytest.raises(Sm2InvalidParameterError, match="parity"):
+            dev.configure_kline(parity=cast("Any", "mark"))
+
+        kline = dev.configure_kline(baudrate=10400, k_pin=7, l_pin=15)
+        with pytest.raises(Sm2InvalidParameterError, match="empty"):
+            kline.send(b"")
+
+        # 9-byte payload + 1-byte checksum = 10 words -> 3 shuttles (4 + 4 + 2)
+        payload = bytes(range(1, 10))
+        kline.send(payload, timeout_s=1.0)
+        assert bytes(fw.sent_suart_bytes) == append_kline_checksum(payload)
+        assert fw.suart_shuttle_calls == 3
+
+        # Tight logical recv timeout (0.01s) must keep USB Bulk IN timeout >= 0.5s
+        usb_timeouts: list[float] = []
+        orig_transact = dev.transport.transact
+
+        def _spy_transact(opcode: int, data: bytes = b"", *, timeout_s: float = 2.0) -> bytes:
+            if opcode == Opcode.SUART_SHUTTLE:
+                usb_timeouts.append(timeout_s)
+            return orig_transact(opcode, data, timeout_s=timeout_s)
+
+        monkeypatch.setattr(dev.transport, "transact", _spy_transact)
+        with pytest.raises(Sm2TimeoutError):
+            kline.recv(timeout_s=0.01, poll_interval_s=0.0)
+        assert usb_timeouts
+        assert all(t >= 0.5 for t in usb_timeouts)

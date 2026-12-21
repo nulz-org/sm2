@@ -13,6 +13,7 @@ from nulz_sm2.errors import (
     Sm2TimeoutError,
 )
 from nulz_sm2.kline import (
+    SUART_MAX_SHUTTLE_TX_WORDS,
     FastInitTimings,
     FiveBaudResult,
     FiveBaudTimings,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from nulz_sm2.device import Sm2Device
 
 NRC_RESPONSE_PENDING = 0x78
+_USB_SHUTTLE_TIMEOUT_FLOOR_S = 0.5
 _DEFAULT_FAST_INIT_TIMINGS = FastInitTimings()
 
 
@@ -236,6 +238,8 @@ class Sm2IsoTpChannel:
     def send_pdu(self, pdu: bytes, *, timeout_s: float = 2.0) -> None:
         """Send one ISO-TP PDU with hardware TX FIFO backpressure (``can_tx_free`` blocks)."""
         if self.mode == "sync_0b":
+            if not pdu:
+                raise Sm2InvalidParameterError("ISO-TP PDU length must be 1..4095, got 0")
             self.device.isotp_exchange_sync(
                 tx_id=self.tx_id,
                 rx_id=self.rx_id,
@@ -263,7 +267,10 @@ class Sm2IsoTpChannel:
                         f"(need {needed} blocks, have {tx_free})"
                     )
                 status, rx = self.device.can_shuttle(
-                    self.bus_idx, (), max_rx_frames=256, timeout_s=min(rem, 0.2)
+                    self.bus_idx,
+                    (),
+                    max_rx_frames=256,
+                    timeout_s=max(_USB_SHUTTLE_TIMEOUT_FLOOR_S, min(rem, 1.0)),
                 )
                 self._drain_tx_status_events(rx)
                 tx_free = status.can_tx_free(self.bus_idx)
@@ -273,9 +280,9 @@ class Sm2IsoTpChannel:
 
             budget = min(CAN_MAX_SHUTTLE_TX_BLOCKS, tx_free)
             end = self._take_tx_batch(frames, idx, budget)
-            rem = max(0.05, deadline - self._clock())
+            usb_timeout = max(_USB_SHUTTLE_TIMEOUT_FLOOR_S, deadline - self._clock())
             _status, rx = self.device.can_shuttle(
-                self.bus_idx, frames[idx:end], max_rx_frames=256, timeout_s=rem
+                self.bus_idx, frames[idx:end], max_rx_frames=256, timeout_s=usb_timeout
             )
             self._drain_tx_status_events(rx)
             idx = end
@@ -497,13 +504,38 @@ class Sm2KLineChannel:
         self._rx_messages.extend(msgs)
 
     def send(self, payload: bytes, *, timeout_s: float = 2.0) -> None:
-        """Send one K-Line message via ``0x1D`` (appends checksum unless ``no_checksum=True``)."""
+        """Send one K-Line message via ``0x1D`` with SUART TX FIFO backpressure."""
+        if not payload:
+            raise Sm2InvalidParameterError("K-Line payload must not be empty")
         wire = bytes(payload) if self.no_checksum else append_kline_checksum(payload)
         tx_words = encode_suart_tx_words(wire)
-        _status, rx_words = self.device.suart_shuttle(
-            tx_words, max_rx_words=512, timeout_s=timeout_s
-        )
-        self._ingest_words(rx_words)
+        deadline = self._clock() + max(0.1, float(timeout_s))
+        idx = 0
+        while idx < len(tx_words):
+            tx_free = self.device.last_fifo_status.suart_tx_free
+            if tx_free <= 0:
+                rem = deadline - self._clock()
+                if rem <= 0.0:
+                    raise Sm2TimeoutError("SUART TX FIFO full waiting to send K-Line frame")
+                status, rx_words = self.device.suart_shuttle(
+                    (),
+                    max_rx_words=512,
+                    timeout_s=max(_USB_SHUTTLE_TIMEOUT_FLOOR_S, min(rem, 1.0)),
+                )
+                self._ingest_words(rx_words)
+                tx_free = status.suart_tx_free
+                if tx_free <= 0:
+                    self._sleep(min(0.005, max(0.0, deadline - self._clock())))
+                    continue
+            batch_len = min(tx_free, SUART_MAX_SHUTTLE_TX_WORDS, len(tx_words) - idx)
+            usb_timeout = max(_USB_SHUTTLE_TIMEOUT_FLOOR_S, deadline - self._clock())
+            _status, rx_words = self.device.suart_shuttle(
+                tx_words[idx : idx + batch_len],
+                max_rx_words=512,
+                timeout_s=usb_timeout,
+            )
+            self._ingest_words(rx_words)
+            idx += batch_len
 
     def recv(self, *, timeout_s: float = 1.0, poll_interval_s: float = 0.005) -> bytes:
         """Receive one complete K-Line message delimited by ``P1_MAX`` (``0x1000`` gap word)."""
@@ -520,7 +552,9 @@ class Sm2KLineChannel:
                     return raw if self.no_checksum else verify_and_strip_kline_checksum(raw)
                 raise Sm2TimeoutError("K-Line RX timeout waiting for ECU message")
             _status, rx_words = self.device.suart_shuttle(
-                (), max_rx_words=512, timeout_s=min(rem, 0.2)
+                (),
+                max_rx_words=512,
+                timeout_s=max(_USB_SHUTTLE_TIMEOUT_FLOOR_S, min(rem, 1.0)),
             )
             self._ingest_words(rx_words)
             if not self._rx_messages and poll_interval_s > 0.0:
