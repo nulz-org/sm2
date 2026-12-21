@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag
 from typing import TYPE_CHECKING
 
-from nulz_sm2.errors import Sm2InvalidParameterError, Sm2ProtocolError
+from nulz_sm2.errors import Sm2InvalidParameterError, Sm2ProtocolError, Sm2TimeoutError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -110,8 +110,8 @@ class CanFrameFlags(IntFlag):
 class CanStatusEventType(IntEnum):
     """Notification code in ``data[1]`` of RX status frames (``wire_id & 0x20000000``)."""
 
-    ISOTP_TX_DONE = 0x01
-    ISOTP_TX_ERROR = 0x02
+    ISOTP_TX_ERROR = 0x01
+    ISOTP_TX_DONE = 0x02
     ISOTP_RX_ERROR = 0x03
     PERIODIC_TX_FIRED = 0x04
 
@@ -643,7 +643,9 @@ def encode_isotp_exchange_request(  # noqa: PLR0913
 def decode_isotp_exchange_response(payload: bytes) -> tuple[int, bool, int, bytes]:
     """Decode the reply payload of ``0x0B`` into ``(rx_id, is_extended_id, rx_ext_addr, pdu)``."""
     if len(payload) < 6:
-        raise Sm2ProtocolError(f"short 0x0B ISO-TP reply: got {len(payload)} bytes")
+        raise Sm2TimeoutError(
+            f"0x0B ISO-TP exchange received no response from ECU ({len(payload)} bytes)"
+        )
     raw_rx, raw_ea = struct.unpack_from("<IB", payload, 0)
     rx_id, is_ext, _is_rtr = decode_wire_can_id(int(raw_rx))
     return rx_id, is_ext, int(raw_ea), bytes(payload[5:])

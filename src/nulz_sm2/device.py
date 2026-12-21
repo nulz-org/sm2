@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import struct
 import threading
 import time
@@ -38,6 +39,7 @@ from nulz_sm2.kline import (
     verify_and_strip_kline_checksum,
 )
 from nulz_sm2.protocol import (
+    FIFO_STATUS_SIZE,
     SM2_USB_PID,
     SM2_USB_VID,
     DeviceInfo,
@@ -208,7 +210,19 @@ class Sm2Device:
                 struct.pack("<H", mask_val),
                 timeout_s=timeout_s,
             )
-            status = decode_fifo_status(resp, 0)
+            # SM2 Pro firmware (e.g. app_version 0x1070) returns a compact 4-byte
+            # (can0_tx_free, can0_rx_queued) reply for 0x53 rather than a full 20-byte block.
+            if len(resp) >= FIFO_STATUS_SIZE:
+                status = decode_fifo_status(resp, 0)
+            elif len(resp) >= 4:
+                can0_tx_free, can0_rx_queued = struct.unpack_from("<HH", resp, 0)
+                status = dataclasses.replace(
+                    self.last_fifo_status,
+                    can0_tx_free=int(can0_tx_free),
+                    can0_rx_queued=int(can0_rx_queued),
+                )
+            else:
+                status = self.last_fifo_status
             self.last_fifo_status = status
             can_clear: list[int] = []
             if mask_val & FifoClearMask.CAN0_RX:
@@ -268,6 +282,8 @@ class Sm2Device:
         filters: Sequence[CanFilter] | None = None,
         periodic_messages: Sequence[CanPeriodicMessage] = (),
         mode: int = 2,
+        tx_timeout_param: int = 10,
+        rx_timeout_param: int = 10,
         timeout_s: float = 2.0,
     ) -> int:
         """Enable and configure a CAN / CAN-FD controller with pin multiplexing."""
@@ -287,6 +303,8 @@ class Sm2Device:
             listen_only=listen_only,
             bitrate=bitrate,
             fd_data_bitrate=fd_data_bitrate,
+            tx_timeout_param=tx_timeout_param,
+            rx_timeout_param=rx_timeout_param,
             periodic_messages=list(periodic_messages),
             filters=effective_filters,
         )
@@ -416,17 +434,36 @@ class Sm2Device:
         extra_pass_ids: Sequence[int] = (),
         n_bs_ms: int = 1000,
         n_cr_ms: int = 1000,
-        wft_max: int = 10,
+        wft_max: int = 0,
     ) -> Sm2IsoTpChannel:
         """Configure a CAN bus for hardware-assisted ISO-TP and return an ``Sm2IsoTpChannel``."""
         if mode == "sync_0b":
+            sync_filters: list[CanFilter] = [
+                CanFilter(
+                    filter_type=CanFilterType.PASS,
+                    mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
+                    pattern_id=rx_id,
+                    is_extended_id=is_extended_id,
+                )
+            ]
+            sync_filters.extend(
+                CanFilter(
+                    filter_type=CanFilterType.PASS,
+                    mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
+                    pattern_id=int(extra_id),
+                    is_extended_id=is_extended_id,
+                )
+                for extra_id in extra_pass_ids
+            )
             resolved_bus = self.configure_can(
                 bitrate=bitrate,
                 pins=pins,
                 bus_idx=bus_idx,
                 termination_120_ohm=termination_120_ohm,
                 mode=0,
-                filters=[],
+                tx_timeout_param=min(6500, max(50, int(n_bs_ms))),
+                rx_timeout_param=min(6500, max(50, int(n_cr_ms))),
+                filters=sync_filters,
             )
             return Sm2IsoTpChannel(
                 self,
@@ -438,6 +475,7 @@ class Sm2Device:
                 pad_byte=pad_byte,
                 ext_addr=ext_addr,
                 mode="sync_0b",
+                n_cr_timeout_s=max(0.05, float(n_cr_ms) / 1000.0),
                 clock=self._clock,
                 sleep=self._sleep,
             )

@@ -402,19 +402,18 @@ class CanFilter:
     flow_control_ext_addr: int = 0
     iso_flags: IsoTpFilterFlags = IsoTpFilterFlags.NONE
     n_as_us: int = 1_000_000
-    n_ar_us: int = 1_000_000
     n_bs_us: int = 1_000_000
-    n_br_us: int = 1_000_000
+    n_br_us: int = 0
+    n_ar_us: int = 1_000_000
     n_cr_us: int = 1_000_000
-    n_cs_us: int = 1_000_000
+    n_cs_us: int = 0
     tx_bs_override: int | None = None
     tx_stmin_override: int | None = None
     rx_bs: int | None = None
     rx_stmin: int | None = None
-    pad_byte: int = 0xFF
+    pad_byte: int = 0x00
     max_rx_pdu_size: int = 0x0FFF
     wft_max: int = 0
-    rx_extra_param: int = 0
 
     @classmethod
     def pass_all(cls, *, is_extended_id: bool = False) -> CanFilter:
@@ -442,7 +441,9 @@ class CanFilter:
         ext_addr: tuple[int, int] | None = None,
         n_bs_ms: int = 1000,
         n_cr_ms: int = 1000,
-        wft_max: int = 10,
+        n_br_ms: int = 0,
+        n_cs_ms: int = 0,
+        wft_max: int = 0,
         max_rx_pdu_size: int = 0x0FFF,
     ) -> CanFilter:
         mask = (
@@ -472,11 +473,11 @@ class CanFilter:
             flow_control_ext_addr=fc_ea,
             iso_flags=flags,
             n_as_us=1_000_000,
-            n_ar_us=1_000_000,
             n_bs_us=int(n_bs_ms) * 1000,
-            n_br_us=1_000_000,
+            n_br_us=int(n_br_ms) * 1000,
+            n_ar_us=1_000_000,
             n_cr_us=int(n_cr_ms) * 1000,
-            n_cs_us=1_000_000,
+            n_cs_us=int(n_cs_ms) * 1000,
             tx_bs_override=tx_bs_override,
             tx_stmin_override=tx_stmin_override,
             rx_bs=rx_bs,
@@ -536,8 +537,13 @@ class CanFilter:
         if self.rx_stmin is not None:
             flags |= int(IsoTpFilterFlags.OVERRIDE_RX_STMIN)
             rx_stmin_val = self.rx_stmin & 0xFF
-        wft_timeout = max(self.n_br_us // 3, 1000)
+        wft_timeout = max(self.n_ar_us // 3, 1000)
 
+        # Exact byte layout verified from smj2534.dll FUN_10037e10 and physical SM2 Pro silicon:
+        # +0x14=N_As, +0x18=N_Bs, +0x1C=N_Br (FC TX delay, default 0), +0x22=0xFF,
+        # +0x23=N_Ar, +0x27=N_Cr, +0x2B=N_Cs (CF TX delay, default 0),
+        # +0x2F=wft_timeout, +0x33=max_rx_pdu, +0x37=wft_max, +0x38=rx_bs,
+        # +0x39=rx_stmin, +0x3A=pad_byte (ISO15765_PAD_VALUE).
         return _CAN_FILTER_STRUCT.pack(
             wire_mask,
             wire_pattern,
@@ -548,12 +554,12 @@ class CanFilter:
             wire_fc,
             flags,
             self.n_as_us,
-            self.n_ar_us,
             self.n_bs_us,
+            self.n_br_us,
             tx_bs_val,
             tx_stmin_val,
-            self.pad_byte & 0xFF,
-            self.n_br_us,
+            0xFF,
+            self.n_ar_us,
             self.n_cr_us,
             self.n_cs_us,
             wft_timeout,
@@ -561,7 +567,7 @@ class CanFilter:
             self.wft_max & 0xFF,
             rx_bs_val,
             rx_stmin_val,
-            self.rx_extra_param & 0xFF,
+            self.pad_byte & 0xFF,
         )
 
 
