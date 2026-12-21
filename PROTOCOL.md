@@ -1,0 +1,408 @@
+# Scanmatik 2 / 2 Pro (SM2 Pro) Wire Protocol Specification
+
+Technical wire-level protocol specification for the Scanmatik 2 (`hw_type=1`) and Scanmatik 2 Pro (`hw_type=2` / `3`) J2534 diagnostic adapters over USB (`VID 0x20A2`, `PID 0x0001`).
+
+## 1. USB Transport Layer
+
+| Property | Value |
+| --- | --- |
+| USB Vendor ID | `0x20A2` |
+| USB Product ID (SM2 / SM2 Pro) | `0x0001` |
+| USB Product ID (SM3) | `0x0002` (uses a different encapsulated host-driver IOCTL envelope; not covered here) |
+| USB Class | Vendor-specific (`0xFF`), single bulk interface with one Bulk OUT and one Bulk IN endpoint |
+| Endpoint `wMaxPacketSize` | 64 bytes (USB Full Speed; discovered dynamically from the active interface descriptor) |
+| External power requirement | SM2 Pro requires external 12V power on OBD pin 16 (and GND on pins 4/5) to boot its application firmware. On USB 5V power alone the device may enumerate, but application commands on the bulk endpoints do not respond. |
+
+### Bulk Transfer Chunking
+
+Every command request and response is transmitted directly over the Bulk OUT and Bulk IN pipes with no extra USB-level encapsulation or trailing CRC:
+
+- **Host -> Device (Bulk OUT):** single bulk write of `4 + payload_len` bytes (Windows driver IOCTL `0x222005`).
+- **Device -> Host (Bulk IN):** read the first chunk of up to `wMaxPacketSize` (64) bytes (Windows driver IOCTL `0x22200A`). Validate the 4-byte header and extract `payload_len`. If `payload_len > (chunk_size - 4)`, issue a second Bulk IN read for the remaining `payload_len - (chunk_size - 4)` bytes.
+- **Pipe recovery:** on sync failure or stall, clear endpoint halts / reset the bulk pipes and retry the `0x86` echo probe (Windows driver IOCTL `0x22200E`, up to 10 retries with 300 ms delay).
+
+## 2. Packet Framing
+
+All transports (USB, Bluetooth RFCOMM, Wi-Fi Direct TCP) share the same 4-byte header format. Maximum payload length on SM2 / SM2 Pro is `0x100E` (4110 bytes; total frame 4114 bytes).
+
+```text
+Offset  Size  Type       Field
+------  ----  ---------  ------------------------------------------------------
+0       1     uint8      opcode (Host -> Device) or status (Device -> Host)
+1       2     uint16 LE  payload_len (0..0x100E)
+3       1     uint8      hdr_checksum = (byte[0] + byte[1] + byte[2] + 0x55) & 0xFF
+4       N     bytes      payload (N == payload_len)
+```
+
+### Request / Response and Async Event Protocol (`0xFC`, `0xFD`, `0xFE`)
+
+The adapter operates half-duplex per transaction, with asynchronous bus data piggybacked via status byte `0xFE`:
+
+1. Host sends `[opcode][len_le][hdr_sum][payload]` (for any normal command `opcode not in {0xFC, 0xFD, 0xFE}`).
+2. Host reads a reply frame `[status][resp_len][resp_sum][resp_payload]`:
+   - If `status == 0xFE` (**async event packet**): host parses and buffers the TLV events in `resp_payload`, then sends a zero-length continuation packet `[0xFC, 0x00, 0x00, 0x51]` (note `(0xFC + 0 + 0 + 0x55) & 0xFF = 0x51`) and loops reading the next reply until `status != 0xFE`.
+   - If `status == 0x00` (`SMSTATUS_SUCCESS`): command succeeded; `resp_payload` contains the command reply.
+   - Otherwise (`status != 0x00` and `status != 0xFE`): command failed with `SMSTATUS` code `status`.
+3. **Explicit async polling (`0xFD`):** when the device advertises async event support (capability bit 2 = `0x04`), the host may send `[0xFD, 0x00, 0x00, 0x52]` (`hdr_sum = (0xFD + 0x55) & 0xFF = 0x52`). The device replies with `status == 0xFE`:
+   - If `resp_len > 0`: host ingests the events and sends `0xFD` again until `resp_len == 0`.
+   - If `resp_len == 0`: no more queued async events.
+
+### Async Event TLV Format (`status == 0xFE`)
+
+The `0xFE` payload contains zero or more packed TLV records:
+
+```text
+Offset  Size  Type       Field
+------  ----  ---------  -----------------------------------
+0       1     uint8      event_type
+1       1     uint8      reserved (0)
+2       2     uint16 LE  event_len
+4       M     bytes      event_data (M == event_len)
+```
+
+| `event_type` | Contents |
+| --- | --- |
+| `0x00` | CAN RX frames (16-byte-aligned records; `uint16 @ +2` bits `0..1` select `can_bus` `0..2`; see Section 6) |
+| `0x01` | SUART / K-Line RX 16-bit words (`uint16 LE` array; see Section 8) |
+| `0x02` | J1850 RX frames (15-byte records: `[flags:1][len:1][extra:1][data:12]`) |
+| `0x13` | 20-byte FIFO status block (`10 x uint16 LE`; see Section 5) |
+
+## 3. Status Codes (`SMSTATUS`)
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `0x00` | `SMSTATUS_SUCCESS` | Command completed successfully |
+| `0x01` | `SMSTATUS_INVALID_PARAMETER` | Invalid argument, range, pin, or frame length |
+| `0x02` | `SMSTATUS_TXTIMEOUT` | Bus transmit timeout |
+| `0x03` | `SMSTATUS_INVALID_RESPONSE` | Malformed or unexpected device response |
+| `0x04` | `SMSTATUS_INVALID_INTERFACE` | Invalid transport interface |
+| `0x05` | `SMSTATUS_RADIOLINK_DENIED` | Wireless link rejected |
+| `0x06` | `SMSTATUS_UNSUCCESSFUL` | Generic operation failure |
+| `0x07` | `SMSTATUS_APPINITFAILED` | Application firmware init/boot failed |
+| `0x08` | `SMSTATUS_REQUEST_REJECTED` | Request rejected by adapter state |
+| `0x09` | `SMSTATUS_DEVICE_NOT_FOUND` | Device disconnected or I/O error |
+| `0x0A` | `SMSTATUS_ABORTED` | Operation aborted |
+| `0x0B` | `SMSTATUS_NO_RESPONSE` | ECU / bus did not respond (timeout) |
+| `0x0C` | `SMSTATUS_LOW_RESOURCES` | Out of buffers / FIFO slots |
+| `0x0D` | `SMSTATUS_NO_RADIO_DONGLE_FOUND` | No wireless dongle found |
+| `0x0E` | `SMSTATUS_OPERATION_WAS_NEVER_PERFORMED` | Prerequisite operation missing |
+| `0x0F` | `SMSTATUS_FILE_IO_ERROR` | Host file I/O error |
+| `0x10` | `SMSTATUS_INVALID_LENGTH` | Invalid packet or data length |
+| `0x16` | `SMSTATUS_NO_USB_HOST_HARDWARE_FOUND` | USB host unavailable |
+| `0x18` | `SMSTATUS_UNSUPPORTED` | Feature not supported by firmware/hardware |
+| `0x1A` | `SMSTATUS_DEVICE_IN_USE_BY_ANOTHER_PROCCESS` | Device already claimed exclusively |
+| `0x21` | `SMSTATUS_WIRELESS_CREDENTIALS_WRONG` | Wireless authentication failed |
+
+## 4. Handshake and Device Management Commands
+
+### `0x86` -- Echo / Sync Ping
+
+- **Request:** `N` bytes (`0 <= N <= 0x100E`). During USB open, host sends 4 bytes containing a big-endian `uint32` timestamp.
+- **Response (`status=0x00`):** identical `N` bytes echoed verbatim.
+
+### `0x83` -- Get Device Info
+
+- **Request:** empty (`len = 0`).
+- **Response (`status=0x00`):** variable-length binary descriptor (up to `>= 0x42` bytes):
+
+| Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `uint32 LE` | `serial_number` |
+| `0x04` | 4 | `uint32 LE` | `fw_version_minor_or_build` (present if `len >= 12`) |
+| `0x08` | 4 | `uint32 LE` | `boot_version` (present if `len >= 12`) |
+| `0x0C` | 4 | `uint32 LE` | `app_version` (`0xFFFFFFFF` if app not loaded; present if `len >= 16`) |
+| `0x10` | 1 | `uint8` | `hw_type`: `0`/`1` = SM2, `2`/`3` = SM2 Pro, `5` = SM3 (present if `len >= 17`) |
+| `0x11` | 1 | `uint8` | `hw_flags` (present if `len >= 18`) |
+| `0x12` | 48 | `bytes` | Extended capability / interface metadata blocks (3 x 16-byte blocks when `len >= 0x22`, `0x32`, `0x42`) |
+
+Derived host-side capability flags by `hw_type`:
+- `hw_type == 1` (SM2): `cap_mask = 0xE001FFF3`, `extra_caps = 0x0000`
+- `hw_type in {2, 3}` (SM2 Pro): `cap_mask = 0xFFE1FFFF`, `extra_caps = 0x0000`
+- `hw_type == 5` (SM3): `cap_mask = 0xFFE1FFFF`, `extra_caps = 0x0003`
+
+### `0x88` -- Start / Initialize Application
+
+- **Request:** empty (`len = 0`).
+- **Response:** `status == 0x00` (or `0x01` if already initialized; `0x08` maps to `SMSTATUS_APPINITFAILED`).
+
+### `0x20` -- Read Battery and Programming Voltages (`READ_VBATT` / `READ_PROG_VOLTAGE`)
+
+- **Request:** empty (`len = 0`).
+- **Response (`status=0x00`, 4 bytes):**
+
+| Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 2 | `uint16 LE` | `vbatt_mv` -- OBD pin 16 battery voltage in millivolts (`READ_VBATT`) |
+| `0x02` | 2 | `uint16 LE` | `vprog_mv` -- Measured Vprog output voltage in millivolts (`READ_PROG_VOLTAGE`) |
+
+### `0x53` -- Clear Hardware FIFOs (`Clear_FifoV2`)
+
+- **Request (2 bytes):** `uint16 LE` bitmask `clear_mask`:
+
+| Bit | Mask | Target FIFO |
+| --- | --- | --- |
+| 0 | `0x0001` | SUART TX FIFO |
+| 1 | `0x0002` | SUART RX FIFO |
+| 2 | `0x0004` | J1850 TX FIFO |
+| 3 | `0x0008` | J1850 RX FIFO |
+| 4 | `0x0010` | CAN0 TX FIFO |
+| 5 | `0x0020` | CAN0 RX FIFO |
+| 6 | `0x0040` | CAN1 TX FIFO |
+| 7 | `0x0080` | CAN1 RX FIFO |
+| 8 | `0x0100` | CAN2 TX FIFO |
+| 9 | `0x0200` | CAN2 RX FIFO |
+
+- **Response (`status=0x00`, 20 bytes):** 20-byte FIFO status block.
+
+## 5. Adapter Configuration Transaction (`0x50`, `0x51`, `0x52`)
+
+All bus parameters, pin multiplexer routes, Vprog/Vgnd switches, PWM outputs, SUART/K-Line settings, CAN bitrates, periodic TX slots, and CAN acceptance / ISO-TP Flow Control filters are committed atomically by sending three sequential commands:
+
+1. **`0x50`** -- Global + Vprog/Vgnd + SUART + J1850 + PWM0/PWM1 + CAN0 (`0x130 + can0.num_filters * 0x3B` bytes)
+2. **`0x51`** -- CAN1 (`0xB8 + can1.num_filters * 0x3B` bytes)
+3. **`0x52`** -- CAN2 (`0xB8 + can2.num_filters * 0x3B` bytes)
+
+`0x52` returns the **20-byte FIFO Status Block** (`10 x uint16 LE`):
+
+| Offset | Field |
+| --- | --- |
+| `0x00` | `can0_tx_free_blocks` (16-byte blocks) |
+| `0x02` | `can0_rx_queued` |
+| `0x04` | `can1_tx_free_blocks` |
+| `0x06` | `can1_rx_queued` |
+| `0x08` | `can2_tx_free_blocks` |
+| `0x0A` | `can2_rx_queued` |
+| `0x0C` | `suart_tx_free_words` |
+| `0x0E` | `suart_rx_queued_words` |
+| `0x10` | `j1850_tx_free` |
+| `0x12` | `j1850_rx_queued` |
+
+### `0x50` Wire Payload Layout (`0x130` Fixed Bytes + `can0.num_filters * 0x3B`)
+
+| Wire Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 1 | `uint8` | `global_mode` (`0..2`, default `0`) |
+| `0x01` | 1 | `uint8` | `global_flags` (bit 1 `0x02`: async push enable; bit 2 `0x04`: extended mode; bit 3 `0x08`: cap bit 1) |
+| `0x02` | 1 | `uint8` | `kline_pullup_mode` (`0..3`, default `0`) |
+| `0x03` | 4 | `uint32 LE` | `reserved` (`0`) |
+| `0x07` | 1 | `uint8` | `aux_pin0` (`0..18`, default `0`) |
+| `0x08` | 1 | `uint8` | `aux_pin1` (`0..18`, default `0`) |
+| `0x09` | 2 | `uint16 LE` | `vprog_mv` (`0` or `5000..24000` mV; max `0x5DC0`) |
+| `0x0B` | 2 | `uint16 LE` | `vprog_pin_mask` (`1 << pin`, at most one bit set; allowed bits mask `0x7B41`: pins `{0, 6, 8, 9, 11, 12, 13, 14}`) |
+| `0x0D` | 2 | `uint16 LE` | `vgnd_pin_mask` (`1 << pin`; J2534 allowed pins `{1, 9, 12, 15}`; bits `0x0031` forbidden; must satisfy `(vprog_pin_mask & vgnd_pin_mask) == 0`) |
+| `0x0F` | 2 | `uint16 LE` | `vprog_reserved` (`0`) |
+| `0x11` | 27 | `SuartConfig` | SUART / K-Line configuration block (see below) |
+| `0x2C` | 45 | `bytes` | J1850 configuration block (zeroed when unused) |
+| `0x59` | 14 | `PwmConfig` | PWM0: `[flags:1][pin:1][period_ns:4][ontime_ns:4][extra_ns:4]` |
+| `0x67` | 14 | `PwmConfig` | PWM1: `[flags:1][pin:1][period_ns:4][ontime_ns:4][extra_ns:4]` |
+| `0x75` | 3 | `bytes` | `tail_flags` (`[u16 LE][u8]`, default `0`) |
+| `0x78` | 184 | `CanBusHeader` | CAN0 controller header (`0xB8` bytes) |
+| `0x130` | `N * 59` | `CanFilter[N]` | CAN0 hardware filters (`N = can0.num_filters`, `0 <= N <= 64`) |
+
+### `SuartConfig` Block (`0x1B` = 27 Bytes, at `0x50` Offset `0x11`)
+
+| Rel Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 1 | `uint8` | `enabled` (`0` or `1`) |
+| `0x01` | 4 | `uint32 LE` | `baudrate` (`1..251000` bps; e.g. `10400`) |
+| `0x05` | 1 | `uint8` | `tx_pin` (OBD pin `1..15`, e.g. `7` for K-Line; `0` if mode bits `0..2` are `2` or `4`) |
+| `0x06` | 1 | `uint8` | `rx_pin` (OBD pin `1..15`, e.g. `7` for K-Line) |
+| `0x07` | 1 | `uint8` | `l_pin` (OBD pin `1..15`, e.g. `15` for L-Line; `0` = K-Line only) |
+| `0x08` | 1 | `uint8` | `mode` (`1` = SCI / GM-UART, `2` = alt, `3` = ISO9141 / ISO14230) |
+| `0x09` | 2 | `uint16 LE` | `p4_min_ms` (`0..1000` ms; inter-byte TX spacing; J2534 half-ms converted as `(v + 1) // 2`) |
+| `0x0B` | 2 | `uint16 LE` | `p3_min_ms` (`0..6500` ms; inter-message gap; clamped `>= p1_max_ms` unless overridden) |
+| `0x0D` | 2 | `uint16 LE` | `p2_or_reserved` (`0..6500` ms) |
+| `0x0F` | 1 | `uint8` | `data_bits` (`8` or `7`) |
+| `0x10` | 2 | `uint16 LE` | `flags`: bits `0..2` = `3` to remap K-Line pins 6/14 via CAN transceiver (`SM_ISO_PINS_06_14_REMAP_TO_CAN`); bit 4 (`0x0010`) = odd parity; bit 5 (`0x0020`) = even parity |
+| `0x12` | 2 | `uint16 LE` | `rx_timeout_ms` (`0..6500`, default `6500` = `0x1964`) |
+| `0x14` | 2 | `uint16 LE` | `w_timeout_ms` (`0..6500`, default `300` = `0x012C`) |
+| `0x16` | 2 | `uint16 LE` | `p1_max_ms` (`0..6500` ms; RX inter-byte timeout generating `0x4000` message-end marker) |
+| `0x18` | 3 | `bytes` | `reserved` (`0`) |
+
+### `CanBusHeader` Block (`0xB8` = 184 Bytes)
+
+Used at `0x50` offset `0x78` (CAN0), `0x51` offset `0x00` (CAN1), and `0x52` offset `0x00` (CAN2):
+
+| Rel Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 1 | `uint8` | `enabled` (`0` or `1`) |
+| `0x01` | 1 | `uint8` | `mode` (`0` = legacy `0x0A` / `0x0B`, `2` = J2534 shuttle `0x1C`) |
+| `0x02` | 1 | `uint8` | `pin_mux` (see Pin Multiplexer table below) |
+| `0x03` | 1 | `uint8` | `flags` (bit 0 = `listen_only`; range `0..3`) |
+| `0x04` | 4 | `uint32 LE` | `bitrate` (`10000..4000000` bps) |
+| `0x08` | 4 | `uint32 LE` | `fd_data_bitrate` (`0` for classic CAN, or CAN-FD data phase bitrate) |
+| `0x0C` | 1 | `uint8` | `num_filters` (`0..64`) |
+| `0x0D` | 1 | `uint8` | `reserved` (`0`) |
+| `0x0E` | 2 | `uint16 LE` | `tx_timeout_param` (`0..6500`, `10` in J2534 mode) |
+| `0x10` | 2 | `uint16 LE` | `rx_timeout_param` (`0..6500`, `10` in J2534 mode) |
+| `0x12` | 2 | `uint16 LE` | `extra_timeout_param` (`0..6500`, `0` in J2534 mode) |
+| `0x14` | 4 | `bytes` | `reserved` (`0`) |
+| `0x18` | 160 | `Periodic[10]` | 10 hardware periodic CAN TX slots, 16 bytes each: `[interval_ms:u16][flags:u8][dlc:u8 (<=8)][can_id:u32][data:8]` |
+
+### Pin Multiplexer Routing Table (SM2 Pro, `hw_type=2/3`)
+
+| Controller | `pin_mux` Value | OBD-II Pins (High / Low) | Protocol Use |
+| --- | --- | --- | --- |
+| CAN0 (`bus=0`) | `1` | Pins `6` / `14` (`0x060E`) | Standard HS-CAN / ISO15765 |
+| CAN0 (`bus=0`) | `3` | Pin `1` / GND (`0x0100`) | GM Single-Wire CAN (SW-CAN) |
+| CAN1 (`bus=1`) | `2` | Pins `3` / `11` (`0x030B`) | Secondary MS-CAN / HS-CAN |
+| CAN1 (`bus=1`) | `5` | Pins `13` / `12` (`0x0D0C`) | Alt CAN (pin 13 = CAN-H, pin 12 = CAN-L) |
+| CAN1 (`bus=1`) | `6` | Pins `12` / `13` (`0x0C0D`) | Alt CAN (pin 12 = CAN-H, pin 13 = CAN-L) |
+| SUART (K-Line) | `tx_pin`, `rx_pin`, `l_pin` | Default `7` / `15` (`0x070F`); any pair from `{1,2,3,6,7,8,9,10,11,12,13,14,15}` (and `l_pin=0` for K-Line only) | ISO9141 / ISO14230 / KWP2000 |
+| Vprog (5..24V) | `vprog_pin_mask` | `1 << pin` for `pin in {0 (AUX), 6, 8, 9, 11, 12, 13, 14}` | `PassThruSetProgrammingVoltage` (single pin active) |
+| Vgnd (Short to GND) | `vgnd_pin_mask` | `1 << pin` for `pin in {1, 9, 12, 15}` | `PassThruSetProgrammingVoltage(SHORT_TO_GROUND)` |
+
+### `CanFilter` Entry (`0x3B` = 59 Bytes)
+
+Appended immediately after `CanBusHeader` (`num_filters` entries, max 64 per CAN bus):
+
+| Rel Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `uint32 LE` | `mask_id \| 0x80000000` (bit 31 always set on mask; bits `0..28` = 29-bit mask or `0..10` = 11-bit mask) |
+| `0x04` | 4 | `uint32 LE` | `pattern_id` (bit 31 = `1` for 29-bit extended ID, `0` for 11-bit standard ID) |
+| `0x08` | 1 | `uint8` | `mask_ext_addr` (extended ISO-TP address byte mask) |
+| `0x09` | 1 | `uint8` | `pattern_ext_addr` (extended ISO-TP address byte pattern) |
+| `0x0A` | 1 | `uint8` | `filter_type`: `0` = `PASS_FILTER`, `1` = `BLOCK_FILTER`, `2` = `FLOW_CONTROL_FILTER` (hardware ISO-TP) |
+| `0x0B` | 1 | `uint8` | `flow_control_ext_addr` (for `filter_type == 2`) |
+| `0x0C` | 4 | `uint32 LE` | `flow_control_id` (TX CAN ID for `filter_type == 2`; bit 31 = 29-bit flag) |
+| `0x10` | 4 | `uint32 LE` | `iso_flags` (bit 11 `0x0800` = enable HW FC; bit 6 `0x0040` = `ISO15765_FRAME_PAD`; bit 5 `0x0020` = `ISO15765_ADDR_TYPE`; bit 0 `0x0001` = override TX BS; bit 1 `0x0002` = override TX STmin; bit 2 `0x0004` = override RX BS; bit 3 `0x0008` = override RX STmin) |
+| `0x14` | 4 | `uint32 LE` | `n_as_us` (`N_As` timeout in microseconds) |
+| `0x18` | 4 | `uint32 LE` | `n_ar_us` (`N_Ar` timeout in microseconds) |
+| `0x1C` | 4 | `uint32 LE` | `n_bs_us` (`N_Bs` timeout in microseconds) |
+| `0x20` | 1 | `uint8` | `tx_bs_override` (used if `iso_flags & 0x0001`) |
+| `0x21` | 1 | `uint8` | `tx_stmin_override` (used if `iso_flags & 0x0002`) |
+| `0x22` | 1 | `uint8` | `pad_byte` (`0xFF` or `0x00`) |
+| `0x23` | 4 | `uint32 LE` | `n_br_us` (`N_Br` timeout in microseconds) |
+| `0x27` | 4 | `uint32 LE` | `n_cr_us` (`N_Cr` timeout in microseconds) |
+| `0x2B` | 4 | `uint32 LE` | `n_cs_us` (`N_Cs` timeout in microseconds) |
+| `0x2F` | 4 | `uint32 LE` | `wft_timeout_us` (`max(n_br_us // 3, 1000)`) |
+| `0x33` | 4 | `uint32 LE` | `max_rx_pdu_size` (`0x0FFF` for classic CAN, `0x101C` for CAN-FD) |
+| `0x37` | 1 | `uint8` | `wft_max` (`ISO15765_WFT_MAX`) |
+| `0x38` | 1 | `uint8` | `rx_bs` (Flow Control Block Size sent by MCU, used if `iso_flags & 0x0004`) |
+| `0x39` | 1 | `uint8` | `rx_stmin` (Flow Control STmin sent by MCU, used if `iso_flags & 0x0008`) |
+| `0x3A` | 1 | `uint8` | `rx_extra_param` |
+
+## 6. CAN Bus Commands (`0x1C`, `0x0A`)
+
+### `0x1C` -- CAN Shuttle J2534 (Primary Streaming CAN / CAN-FD Interface)
+
+Transfers a batch of TX CAN frames to one controller and fetches queued RX frames plus the 20-byte FIFO status block in a single USB transaction.
+
+- **Request:**
+  - `offset 0` (`uint8`): `bus_idx` (`0` = CAN0, `1` = CAN1, `2` = CAN2)
+  - `offset 1` (`uint16 LE`): `max_rx_frames` (`0..0xFFFF`)
+  - `offset 3..`: zero or more **16-byte-aligned CAN frame records**
+
+- **Response (`status=0x00`):**
+  - `offset 0..19`: 20-byte FIFO status block (`10 x uint16 LE`)
+  - `offset 20..`: zero or more **16-byte-aligned CAN frame records**
+
+- **16-Byte-Aligned CAN Frame Record:**
+  For a frame with payload length `dlc` (`0..8` for classic CAN; `12, 16, 20, 24, 32, 48, 64` for CAN-FD with `flags & 0x40`):
+  - Number of 16-byte blocks: `blocks = ((dlc + 7) >> 4) + 1` (total record size = `blocks * 16` bytes: 16 bytes for `0..8` B classic CAN; 32..80 bytes for CAN-FD).
+  - `word0` (`uint32 LE` at `+0`):
+    - byte 0: `dlc` (actual data length in bytes)
+    - byte 1: `flags`:
+      - `0x02`: `ISO15765_ADDR_TYPE` (extended addressing / TX indication)
+      - `0x20`: `CAN_FD_ESI`
+      - `0x40`: `CAN_FD_FORMAT` (EDL / FDF)
+      - `0x80`: `CAN_FD_BRS`
+    - bytes 2..3 (`uint16 LE`, RX in `0xFE` events): bits `0..1` = `bus_idx` (`0..2`)
+  - `word1` (`uint32 LE` at `+4`): `wire_can_id`:
+    - Bit 31 (`0x80000000`): `1` = 29-bit extended ID, `0` = 11-bit standard ID
+    - Bit 29 (`0x20000000`): `1` = RTR (Remote Transmission Request)
+    - Bits `0..28` (or `0..10`): CAN arbitration ID
+  - `data` (at `+8`): `dlc` payload bytes, zero-padded to the 16-byte record boundary.
+
+### `0x0A` -- Legacy Classic CAN Exchange
+
+- **Request:** `[bus_idx:u8 (0..1)][max_rx:u16 LE][13-byte frames...]` where each frame is `[wire_can_id:u32 LE][dlc:u8 (0..8)][data:8]`.
+- **Response (`status=0x00`):** `[13-byte frames...]`.
+
+## 7. Hardware ISO-TP (`ISO15765`) Architecture
+
+SM2 Pro supports **two** hardware ISO-TP mechanisms:
+
+### Mode A: J2534 MCU Flow-Control Offload (`0x50`–`0x52` `filter_type=2` + `0x1C`)
+
+This is the architecture used by `smj2534.dll` (`ChannelISO15765Base`):
+
+- **MCU responsibility:** When a `CanFilter` with `filter_type = 2` (`FLOW_CONTROL_FILTER`) and `iso_flags & 0x0800` is installed in `0x50`–`0x52`, the adapter MCU intercepts matching ISO-TP First Frames (`PCI = 0x10..0x1F`) and **immediately transmits the Flow Control frame (`30 BS STmin`) on `flow_control_id` in hardware** without USB round-trip latency. On multi-frame TX bursts queued via `0x1C`, the MCU intercepts incoming ECU Flow Control frames (`BS`, `STmin`, `WAIT`, `N_Bs`, `N_Cs`) and paces Consecutive Frames in hardware.
+- **Host responsibility:** The host segments outgoing PDUs into SF / FF + CF frames pushed over `0x1C` and reassembles incoming SF / FF + CF frames delivered via `0x1C` / `0xFE` into complete PDUs (handling `NRC 0x78` `ResponsePending` and upper-layer timeouts).
+
+### Mode B: Synchronous Single-Call On-Chip ISO-TP (`0x0B`)
+
+Exposed by `sm2lib.dll` (`sm2lib_1105`) for single-transaction hardware ISO-TP (up to 4095 bytes):
+
+- **Request (`15 + len(pdu)` bytes):**
+
+| Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 1 | `uint8` | `flags` (bit 0 `0x01`: extended addressing; bit 1 `0x02`: wait for RX response PDU) |
+| `0x01` | 4 | `uint32 LE` | `tx_can_id` (bit 31 = 29-bit ID; bit 29 = RTR) |
+| `0x05` | 1 | `uint8` | `tx_ext_addr` |
+| `0x06` | 4 | `uint32 LE` | `rx_can_id` (bit 31 = 29-bit ID) |
+| `0x0A` | 1 | `uint8` | `rx_ext_addr` |
+| `0x0B` | 4 | `uint32 LE` | `primary_tx_id` (mirrors `tx_can_id` for physical addressing) |
+| `0x0F` | `N` | `bytes` | `pdu` (`0 <= N <= 4095`) |
+
+- **Response (`status=0x00`, `5 + len(rx_pdu)` bytes when `flags & 0x02`):**
+  - `offset 0..3` (`uint32 LE`): `rx_can_id`
+  - `offset 4` (`uint8`): `rx_ext_addr`
+  - `offset 5..`: `rx_pdu` (if `resp_len < 6`, maps to `SMSTATUS_NO_RESPONSE`)
+
+## 8. K-Line / SUART Commands (`0x1D`, `0x04`, `0x10`, `0x08`)
+
+### `0x1D` -- SUART Shuttle (K-Line Streaming Byte I/O)
+
+- **Request (`4 + 2 * num_tx_words` bytes):**
+  - `offset 0` (`uint8`): `flags` (`0`)
+  - `offset 1` (`uint8`): `reserved` (`0`)
+  - `offset 2..3` (`uint16 LE`): `max_rx_words`
+  - `offset 4..`: `uint16 LE` TX words: each byte `b` is encoded as `0x8000 | (b & 0xFF)`.
+- **Response (`status=0x00`, `20 + 2 * num_rx_words` bytes):**
+  - `offset 0..19`: 20-byte FIFO status block
+  - `offset 20..`: `uint16 LE` RX words:
+    - `word & 0x8000 != 0`: received data byte = `word & 0xFF`
+    - `word & 0x4000 != 0`: inter-message gap (`P1_MAX` expired -> end of K-Line frame)
+    - `word & 0x2000 != 0`: UART framing / parity error
+    - `word & 0x1000 != 0`: break / sync / TX echo marker
+    - `word & 0x0800 != 0`: line status / idle marker
+
+### `0x04` -- K-Line 5-Baud Init (`FIVE_BAUD_INIT`)
+
+- **Request (19 bytes):**
+
+| Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `uint32 LE` | `flags`: bit 0 = `iso9141_mode`; bit 1 = `auto_baud_detect`; bit 2 = `skip_inv_kb2_ack` / `no_addr_ack`; bit 3 = `no_sync_wait` |
+| `0x04` | 1 | `uint8` | `target_address` (e.g. `0x33` for OBD-II, `0x01`..`0xFF`) |
+| `0x05` | 1 | `uint8` | `bit_count` (`8`) |
+| `0x06` | 1 | `uint8` | `extra_rx_bytes` (`0` or `1`; `0` for `NO_INV_ADDR`) |
+| `0x07` | 2 | `uint16 LE` | `w1_max_ms` (default `300`, max `6500`) |
+| `0x09` | 2 | `uint16 LE` | `w2_max_ms` (default `500`, max `6500`) |
+| `0x0B` | 2 | `uint16 LE` | `w3_max_ms` (default `300`, max `6500`) |
+| `0x0D` | 2 | `uint16 LE` | `w4_max_ms` (default `300`, max `6500`) |
+| `0x0F` | 2 | `uint16 LE` | `w4_min_ms` (default `35`, max `6500`) |
+| `0x11` | 2 | `uint16 LE` | `w5_ms` (default `50`, max `6500`) |
+
+- **Response (`status=0x00`):**
+  - If `resp_len == 0`: `SMSTATUS_NO_RESPONSE`
+  - `offset 0..3` (`uint32 LE`): `detected_baudrate` (valid when `flags & 2`)
+  - `offset 4` (`uint8`): `kb1` (Keyword Byte 1)
+  - `offset 5` (`uint8`): `kb2` (Keyword Byte 2)
+  - `offset 6` (`uint8`): `extra_len` (`0..64`)
+  - `offset 7..`: `extra_bytes` (e.g., inverted target address echo)
+
+### `0x10` / `0x08` -- K-Line Fast Init (`FAST_INIT`, ISO14230 / KWP2000)
+
+- **Opcode `0x10` (explicit timings, `8 + len(tx_msg)` bytes):**
+  - `offset 0..1` (`uint16 LE`): `t_idle_ms` (default `300`, max `6500`)
+  - `offset 2..3` (`uint16 LE`): `t_inil_ms` (default `25`, max `6500`)
+  - `offset 4..5` (`uint16 LE`): `t_wup_ms` (default `50`, max `6500`)
+  - `offset 6..7` (`uint16 LE`): `max_rx_bytes` (`0` = TX only, else max response length e.g. `0x1020`)
+  - `offset 8..`: `tx_msg` (StartCommunication frame, with 8-bit modular sum checksum appended unless `no_checksum=True`)
+- **Opcode `0x08` (adapter default timings, `2 + len(tx_msg)` bytes):**
+  - `offset 0..1` (`uint16 LE`): `max_rx_bytes`
+  - `offset 2..`: `tx_msg`
+- **Response (`status=0x00`):** raw ECU response bytes (empty -> `SMSTATUS_NO_RESPONSE`). When `no_checksum=False`, the last byte is verified against `sum(resp[:-1]) & 0xFF` and stripped by the host.
