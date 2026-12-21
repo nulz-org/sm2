@@ -39,6 +39,7 @@ from nulz_sm2.protocol import (
     FifoStatus,
     Opcode,
     Sm2CanFrame,
+    decode_device_info,
     decode_packet_header,
     encode_packet,
     parse_async_events,
@@ -303,31 +304,16 @@ class Sm2UsbTransport:
         self.last_fifo_status: FifoStatus | None = None
 
     @classmethod
-    def open(  # noqa: PLR0913
+    def _open_claimed(
         cls,
+        dev: PyUsbDevice,
         *,
-        index: int = 0,
-        serial: str | None = None,
-        bus: int | None = None,
-        address: int | None = None,
-        vid: int = SM2_USB_VID,
-        pid: int = SM2_USB_PID,
-        sync_ping: bool = True,
-        ping_retries: int = 3,
+        sync_ping: bool,
+        ping_retries: int,
     ) -> Sm2UsbTransport:
-        """Open a connected SM2 / SM2 Pro USB adapter via ``libusb``."""
-        devices = find_sm2_usb_devices(vid=vid, pid=pid)
-        if not devices:
-            raise Sm2DisconnectedError(
-                f"no Scanmatik 2 / 2 Pro USB device found (VID=0x{vid:04X}, PID=0x{pid:04X}). "
-                "Verify USB cable and 12V OBD power on pin 16."
-            )
-
-        selected = _select_usb_device(devices, index=index, serial=serial, bus=bus, address=address)
-        intf_num, ep_out, ep_in, chunk_size = _claim_usb_device(selected)
-
+        intf_num, ep_out, ep_in, chunk_size = _claim_usb_device(dev)
         transport = cls(
-            selected,
+            dev,
             ep_out=ep_out,
             ep_in=ep_in,
             chunk_size=chunk_size,
@@ -342,6 +328,69 @@ class Sm2UsbTransport:
                 "application firmware boots."
             )
         return transport
+
+    @classmethod
+    def _open_by_device_info_serial(
+        cls,
+        devices: Sequence[PyUsbDevice],
+        serial: str,
+        *,
+        ping_retries: int,
+    ) -> Sm2UsbTransport:
+        # SM2 Pro sets iSerialNumber=0 in its USB descriptor; its serial number is
+        # exposed only via read-only opcode 0x83 (GET_DEVICE_INFO).
+        for dev in devices:
+            if getattr(dev, "iSerialNumber", 0):
+                continue
+            try:
+                transport = cls._open_claimed(dev, sync_ping=True, ping_retries=ping_retries)
+            except Sm2Error:
+                continue
+            try:
+                info = decode_device_info(
+                    transport.transact(Opcode.GET_DEVICE_INFO, b"", timeout_s=1.0)
+                )
+            except Sm2Error:
+                transport.close()
+                continue
+            if str(info.serial_number) == serial:
+                return transport
+            transport.close()
+        raise Sm2DisconnectedError(f"requested SM2 Pro USB device not found (serial={serial})")
+
+    @classmethod
+    def open(  # noqa: PLR0913
+        cls,
+        *,
+        index: int = 0,
+        serial: str | None = None,
+        bus: int | None = None,
+        address: int | None = None,
+        vid: int = SM2_USB_VID,
+        pid: int = SM2_USB_PID,
+        sync_ping: bool = True,
+        ping_retries: int = 3,
+    ) -> Sm2UsbTransport:
+        """Open a connected SM2 / SM2 Pro USB adapter via ``libusb``."""
+        if (bus is None) != (address is None):
+            raise Sm2InvalidParameterError("bus and address must both be specified together")
+        devices = find_sm2_usb_devices(vid=vid, pid=pid)
+        if not devices:
+            raise Sm2DisconnectedError(
+                f"no Scanmatik 2 / 2 Pro USB device found (VID=0x{vid:04X}, PID=0x{pid:04X}). "
+                "Verify USB cable and 12V OBD power on pin 16."
+            )
+
+        try:
+            selected = _select_usb_device(
+                devices, index=index, serial=serial, bus=bus, address=address
+            )
+        except Sm2DisconnectedError:
+            if serial is not None and bus is None and address is None:
+                return cls._open_by_device_info_serial(devices, serial, ping_retries=ping_retries)
+            raise
+
+        return cls._open_claimed(selected, sync_ping=sync_ping, ping_retries=ping_retries)
 
     def _clear_halts(self) -> None:
         clear_halt = getattr(self._dev, "clear_halt", None)

@@ -269,13 +269,13 @@ Appended immediately after `CanBusHeader` (`num_filters` entries, max 64 per CAN
 | `0x10` | 4 | `uint32 LE` | `iso_flags` (bit 11 `0x0800` = enable HW FC; bit 7 `0x0080` = OEM-app quirk flag; bit 6 `0x0040` = `ISO15765_FRAME_PAD`; bit 5 `0x0020` = `ISO15765_ADDR_TYPE`; bit 0 `0x0001` = override TX BS; bit 1 `0x0002` = override TX STmin; bit 2 `0x0004` = override RX BS; bit 3 `0x0008` = override RX STmin) |
 | `0x14` | 4 | `uint32 LE` | `n_as_us` (`N_As` TX timeout in microseconds; default `1000000`) |
 | `0x18` | 4 | `uint32 LE` | `n_bs_us` (`N_Bs` wait-for-FC timeout in microseconds; default `1000000`) |
-| `0x1C` | 4 | `uint32 LE` | `n_br_us` (`N_Br` delay before MCU transmits FC in microseconds; default `0`) |
+| `0x1C` | 4 | `uint32 LE` | `n_cs_us` (`N_Cs` inter-CF TX delay in microseconds; default `0`; J2534 param `0x30`) |
 | `0x20` | 1 | `uint8` | `tx_bs_override` (used if `iso_flags & 0x0001`) |
 | `0x21` | 1 | `uint8` | `tx_stmin_override` (used if `iso_flags & 0x0002`) |
 | `0x22` | 1 | `uint8` | `reserved_ff` (always `0xFF` in `smj2534.dll` `FUN_10037e10`) |
 | `0x23` | 4 | `uint32 LE` | `n_ar_us` (`N_Ar` RX FC TX timeout in microseconds; default `1000000`) |
 | `0x27` | 4 | `uint32 LE` | `n_cr_us` (`N_Cr` consecutive-frame RX timeout in microseconds; default `1000000`) |
-| `0x2B` | 4 | `uint32 LE` | `n_cs_us` (`N_Cs` inter-CF TX delay in microseconds; default `0`) |
+| `0x2B` | 4 | `uint32 LE` | `n_br_us` (`N_Br` delay before MCU transmits FC in microseconds; default `0`; J2534 param `0x2A`) |
 | `0x2F` | 4 | `uint32 LE` | `wft_timeout_us` (`max(n_ar_us // 3, 1000)`) |
 | `0x33` | 4 | `uint32 LE` | `max_rx_pdu_size` (`0x0FFF` for classic CAN; `0x101C - ext_addr` for CAN-FD ISO-TP) |
 | `0x37` | 1 | `uint8` | `wft_max` (`ISO15765_WFT_MAX`, default `0`) |
@@ -436,7 +436,7 @@ This specification was derived from static reverse engineering of `smndis.sys` (
 
 - USB enumeration (`VID=0x20A2`, `PID=0x0001`, `bConfigurationValue=1`, EP `0x02` OUT / `0x81` IN, `wMaxPacketSize=64`, `iSerialNumber=0`), `0x86` echo across 4..4110 B (including 64B / 128B boundaries), `0x83` `GetDeviceInfo`, `0x88` `init_app`, `0x20` `READ_VBATT` / `READ_PROG_VOLTAGE`.
 - `0x50`–`0x52` config commits (CAN0 6/14, CAN1 3/11, 13/12, 12/13, CAN-FD 500k/2M, SUART K-Line 7/15, 120-ohm termination toggle `global_flags & 0x04`), `0x53` `Clear_FifoV2` (4-byte reply), and `0x1C` / `python-can` live CAN bus reception + hardware acceptance filtering.
-- Hardware ISO-TP in both `j2534_hw_fc` (`filter_type=2` MCU Flow Control: single-frame, multi-frame RX, multi-frame TX with `0x02` `ISOTP_TX_DONE`) and `sync_0b` (`0x0B` single-frame and multi-frame RX).
+- Hardware ISO-TP in both `j2534_hw_fc` (`filter_type=2` MCU Flow Control: single-frame, multi-frame RX, multi-frame TX, `+0x1C` `N_Cs` / `+0x2B` `N_Br` timing offsets, `0x02` `ISOTP_TX_DONE`, and `0x03` `ISOTP_RX_ERROR`) and `sync_0b` (`0x0B` single-frame, multi-frame RX, and multi-frame TX).
 
 ### Pending Hardware Bench Verification
 

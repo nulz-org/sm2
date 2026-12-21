@@ -26,7 +26,13 @@ from nulz_sm2.config import (
     encode_config_packets,
     resolve_can_pin_mux,
 )
-from nulz_sm2.errors import Sm2Error, Sm2StatusError, Sm2TimeoutError, SmStatus
+from nulz_sm2.errors import (
+    Sm2Error,
+    Sm2InvalidParameterError,
+    Sm2StatusError,
+    Sm2TimeoutError,
+    SmStatus,
+)
 from nulz_sm2.kline import (
     FastInitTimings,
     FiveBaudResult,
@@ -40,6 +46,7 @@ from nulz_sm2.kline import (
 )
 from nulz_sm2.protocol import (
     FIFO_STATUS_SIZE,
+    MAX_TIMING_MS,
     SM2_USB_PID,
     SM2_USB_VID,
     DeviceInfo,
@@ -438,6 +445,12 @@ class Sm2Device:
     ) -> Sm2IsoTpChannel:
         """Configure a CAN bus for hardware-assisted ISO-TP and return an ``Sm2IsoTpChannel``."""
         if mode == "sync_0b":
+            sync_bus, _sync_mux = resolve_can_pin_mux(pins, bus_idx=bus_idx)
+            if sync_bus != 0:
+                raise Sm2InvalidParameterError(
+                    f"sync_0b ISO-TP mode (opcode 0x0B) only supports CAN0 (bus_idx=0), "
+                    f"got bus_idx={sync_bus} for pins={pins}"
+                )
             sync_filters: list[CanFilter] = [
                 CanFilter(
                     filter_type=CanFilterType.PASS,
@@ -458,11 +471,11 @@ class Sm2Device:
             resolved_bus = self.configure_can(
                 bitrate=bitrate,
                 pins=pins,
-                bus_idx=bus_idx,
+                bus_idx=sync_bus,
                 termination_120_ohm=termination_120_ohm,
                 mode=0,
-                tx_timeout_param=min(6500, max(50, int(n_bs_ms))),
-                rx_timeout_param=min(6500, max(50, int(n_cr_ms))),
+                tx_timeout_param=min(MAX_TIMING_MS, max(50, int(n_bs_ms))),
+                rx_timeout_param=min(MAX_TIMING_MS, max(50, int(n_cr_ms))),
                 filters=sync_filters,
             )
             return Sm2IsoTpChannel(
