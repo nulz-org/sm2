@@ -23,6 +23,12 @@ repos:
         types: [shell]
       - id: actionlint
         name: actionlint
-        entry: uv run actionlint
+        entry: uv run actionlint -shellcheck shellcheck
         language: system
+        pass_filenames: false
         files: ^\.github/(workflows|actions)/.*\.ya?ml$
+      - id: tombi-lint
+        name: tombi lint
+        entry: uv run tombi lint --offline --error-on-warnings
+        language: system
+        types: [toml]

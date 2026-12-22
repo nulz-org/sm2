@@ -31,18 +31,6 @@ classifiers = [
 can = ["python-can>=4.3"]
 libusb = ["libusb-package>=1.0.26.1"]
 
-[dependency-groups]
-dev = [
-    "actionlint-py>=1.7.12.25",
-    "deptry>=0.25.1",
-    "pre-commit>=4.7.0",
-    "pytest>=8.3",
-    "ruff>=0.17.8",
-    "shellcheck-py>=0.12.0.1",
-    "ty>=1.5.0",
-    "vulture>=2.16",
-]
-
 [project.scripts]
 nulz-sm2 = "nulz_sm2.cli:main"
 
@@ -54,8 +42,24 @@ Homepage = "https://github.com/nulz-org/sm2"
 Repository = "https://github.com/nulz-org/sm2"
 Issues = "https://github.com/nulz-org/sm2/issues"
 
+[dependency-groups]
+dev = [
+    "actionlint-py>=1.7.12.25",
+    "deptry>=0.25.1",
+    "pre-commit>=4.7.0",
+    "pytest>=8.3",
+    "ruff>=0.17.8",
+    "shellcheck-py>=0.12.0.1",
+    "tombi>=1.12.1",
+    "ty>=1.5.0",
+    "vulture>=2.16",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.uv]
+default-groups = ["dev"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
