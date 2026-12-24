@@ -120,7 +120,7 @@ class Sm2Device:
         )
         try:
             return cls(transport, auto_init=auto_init)
-        except Exception:
+        except BaseException:
             transport.close()
             raise
 

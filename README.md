@@ -20,8 +20,9 @@ Protocol specification: [`PROTOCOL.md`](PROTOCOL.md).
 # macOS prerequisite
 brew install libusb
 
-# Install wheel (with optional python-can support)
+# Install wheel (with optional bundled libusb-1.0 or python-can support)
 pip install nulz-sm2
+pip install "nulz-sm2[libusb]"
 pip install "nulz-sm2[can]"
 ```
 
@@ -29,7 +30,9 @@ pip install "nulz-sm2[can]"
 
 Windows may bind the adapter to the official Scanmatik USB-NDIS driver
 (SmNdis) rather than WinUSB. libusb can enumerate such a device but rejects
-opening it with LIBUSB_ERROR_NOT_SUPPORTED (-12). For a single connected
+opening it with LIBUSB_ERROR_NOT_SUPPORTED (-12). USB enumeration still
+requires `libusb-1.0.dll` on Windows (install `nulz-sm2[libusb]` unless your
+environment already bundles `libusb-1.0.dll`). For a single connected
 SM2 / SM2 Pro, the driver falls back to its native SmNdis bulk device link
 without replacing the installed kernel driver or requiring J2534. WinUSB,
 macOS and Linux continue using the existing libusb path. Close other
