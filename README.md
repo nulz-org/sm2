@@ -1,6 +1,6 @@
 # nulz-sm2
 
-Native user-space Python driver and wire protocol specification for **Scanmatik 2 / 2 Pro (SM2 Pro)** USB adapters (`VID 0x20A2`, `PID 0x0001`). Runs directly over `pyusb` / `libusb` on macOS, Linux, and Windows without any kernel extension or DriverKit driver.
+Native user-space Python driver and wire protocol specification for **Scanmatik 2 / 2 Pro (SM2 Pro)** USB adapters (`VID 0x20A2`, `PID 0x0001`). Uses `pyusb` / `libusb` on macOS, Linux and Windows, with native Windows support for the installed Scanmatik USB-NDIS driver.
 
 Protocol specification: [`PROTOCOL.md`](PROTOCOL.md).
 
@@ -24,6 +24,22 @@ brew install libusb
 pip install nulz-sm2
 pip install "nulz-sm2[can]"
 ```
+
+### Windows USB driver binding
+
+Windows may bind the adapter to the official Scanmatik USB-NDIS driver
+(SmNdis) rather than WinUSB. libusb can enumerate such a device but rejects
+opening it with LIBUSB_ERROR_NOT_SUPPORTED (-12). For a single connected
+SM2 / SM2 Pro, the driver falls back to its native SmNdis bulk device link
+without replacing the installed kernel driver or requiring J2534. WinUSB,
+macOS and Linux continue using the existing libusb path. Close other
+Scanmatik applications before opening the adapter. If multiple devices are
+connected, disconnect other devices; the fallback does not guess the mapping
+between driver links and USB bus addresses. The vendor driver can exceed a
+caller-specified USB timeout. If a pending request misses that deadline, the
+connection is discarded immediately and the driver handle is closed after
+the outstanding operation drains. Reconnect rather than reusing an
+in-flight transaction.
 
 ## Quick examples
 

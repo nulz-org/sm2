@@ -1,4 +1,4 @@
-"""User-space ``libusb`` USB transport and transaction engine for Scanmatik 2 Pro.
+"""User-space USB transport and transaction engine for Scanmatik 2 Pro.
 
 Implements direct macOS / Linux / Windows Bulk OUT / Bulk IN transfers for
 ``VID 0x20A2 / PID 0x0001`` without any kernel extension or DriverKit driver,
@@ -12,6 +12,7 @@ import contextlib
 import importlib
 import logging
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -44,6 +45,7 @@ from nulz_sm2.protocol import (
     encode_packet,
     parse_async_events,
 )
+from nulz_sm2.win_ndis import SmNdisUsbDevice
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -258,7 +260,7 @@ def _claim_usb_device(dev: PyUsbDevice) -> tuple[int, int, int, int]:
         usb.util.claim_interface(dev, intf_num)
     except Sm2Error:
         raise
-    except (usb.core.USBError, OSError, ValueError) as exc:
+    except (usb.core.USBError, OSError, ValueError, NotImplementedError) as exc:
         raise Sm2DisconnectedError(f"failed to claim SM2 Pro USB interface: {exc}") from exc
     return intf_num, ep_out, ep_in, chunk_size
 
@@ -275,6 +277,7 @@ class Sm2UsbTransport:
         chunk_size: int = DEFAULT_USB_CHUNK_SIZE,
         interface_number: int | None = None,
         owns_device: bool = False,
+        close_device: Callable[[], None] | None = None,
         send_async_continue: bool = False,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -286,6 +289,7 @@ class Sm2UsbTransport:
         self.chunk_size = max(HEADER_SIZE, int(chunk_size))
         self._interface_number = interface_number
         self._owns_device = owns_device
+        self._close_device = close_device
         # Verified from sm2lib.dll FUN_10008000 / FUN_100076f0: over USB (PID 0x0001),
         # unsolicited 0xFE packets are followed directly by another Bulk IN read without
         # sending 0xFC; 0xFC continuation is only used on BT / Wi-Fi transports.
@@ -311,15 +315,44 @@ class Sm2UsbTransport:
         sync_ping: bool,
         ping_retries: int,
     ) -> Sm2UsbTransport:
-        intf_num, ep_out, ep_in, chunk_size = _claim_usb_device(dev)
-        transport = cls(
-            dev,
-            ep_out=ep_out,
-            ep_in=ep_in,
-            chunk_size=chunk_size,
-            interface_number=intf_num,
-            owns_device=True,
-        )
+        try:
+            intf_num, ep_out, ep_in, chunk_size = _claim_usb_device(dev)
+        except Sm2DisconnectedError as exc:
+            # PyUSB maps LIBUSB_ERROR_NOT_SUPPORTED to NotImplementedError.
+            # Other backends may preserve the original libusb error code.
+            cause = exc.__cause__
+            unsupported = isinstance(cause, NotImplementedError) or (
+                getattr(cause, "backend_error_code", None) == -12
+            )
+            if sys.platform != "win32" or not unsupported:
+                raise
+            # libusb can enumerate an SM2 bound to SmNdis but cannot open it.
+            # The vendor control link is not mapped to libusb's bus/address;
+            # never guess which device to open when multiple adapters exist.
+            devices = find_sm2_usb_devices()
+            if len(devices) != 1:
+                raise Sm2DisconnectedError(
+                    "SmNdis fallback requires exactly one connected SM2 adapter"
+                ) from exc
+            if (getattr(dev, "idVendor", None), getattr(dev, "idProduct", None)) != (
+                SM2_USB_VID,
+                SM2_USB_PID,
+            ):
+                raise
+            if (devices[0].bus, devices[0].address) != (dev.bus, dev.address):
+                raise Sm2DisconnectedError("SM2 device changed during Windows fallback") from exc
+            device = SmNdisUsbDevice.open()
+            transport = cls(device, close_device=device.close)
+            logger.info("Opened SM2 via Windows SmNdis bulk transport")
+        else:
+            transport = cls(
+                dev,
+                ep_out=ep_out,
+                ep_in=ep_in,
+                chunk_size=chunk_size,
+                interface_number=intf_num,
+                owns_device=True,
+            )
         if sync_ping and not transport.sync_on_open(retries=ping_retries):
             transport.close()
             raise Sm2DisconnectedError(
@@ -404,6 +437,8 @@ class Sm2UsbTransport:
             raise Sm2DisconnectedError("SM2 USB transport is closed")
         try:
             written = self._dev.write(self.ep_out, data, timeout=timeout_ms)
+        except Sm2Error:
+            raise
         except Exception as exc:
             if _is_usb_timeout_exc(exc):
                 raise Sm2TimeoutError(f"SM2 USB bulk OUT timed out ({len(data)} bytes)") from exc
@@ -420,6 +455,8 @@ class Sm2UsbTransport:
             raise Sm2DisconnectedError("SM2 USB transport is closed")
         try:
             raw = self._dev.read(self.ep_in, size, timeout=timeout_ms)
+        except Sm2Error:
+            raise
         except Exception as exc:
             if _is_usb_timeout_exc(exc):
                 raise Sm2TimeoutError(f"SM2 USB bulk IN timed out (wanted {size} bytes)") from exc
@@ -613,6 +650,8 @@ class Sm2UsbTransport:
             if self._closed:
                 return
             self._closed = True
+            if self._close_device is not None:
+                self._close_device()
             if self._owns_device:
                 with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
                     if self._interface_number is not None:

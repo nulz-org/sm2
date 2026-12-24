@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nulz-sm2"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native user-space pyusb driver, python-can backend, hardware ISO-TP, K-Line, pin mux, VBATT, and Vprog support for Scanmatik 2 / 2 Pro (SM2 Pro) USB adapters"
 readme = "README.md"
 license = "MIT"
