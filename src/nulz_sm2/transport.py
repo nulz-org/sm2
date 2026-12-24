@@ -169,7 +169,8 @@ def resolve_libusb_backend() -> object:
                 return backend
 
     raise Sm2Error(
-        "libusb-1.0 shared library not found; on macOS install via `brew install libusb`"
+        "libusb-1.0 shared library not found; install `nulz-sm2[libusb]` "
+        "(or on macOS `brew install libusb`, on Linux install `libusb-1.0`)"
     )
 
 
@@ -314,6 +315,43 @@ class Sm2UsbTransport:
         self.last_fifo_status: FifoStatus | None = None
 
     @classmethod
+    def _open_windows_smndis_fallback(
+        cls,
+        dev: PyUsbDevice,
+        exc: Sm2DisconnectedError,
+    ) -> Sm2UsbTransport:
+        # PyUSB maps LIBUSB_ERROR_NOT_SUPPORTED to NotImplementedError.
+        # Other backends may preserve the original libusb error code.
+        cause = exc.__cause__
+        unsupported = isinstance(cause, NotImplementedError) or (
+            getattr(cause, "backend_error_code", None) == -12
+        )
+        if sys.platform != "win32" or not unsupported:
+            raise exc
+        if (getattr(dev, "idVendor", None), getattr(dev, "idProduct", None)) != (
+            SM2_USB_VID,
+            SM2_USB_PID,
+        ):
+            raise exc
+        # libusb can enumerate an SM2 bound to SmNdis but cannot open it.
+        # The vendor control link is not mapped to libusb's bus/address;
+        # never guess which device to open when multiple adapters exist.
+        devices = find_sm2_usb_devices()
+        if len(devices) != 1:
+            raise Sm2DisconnectedError(
+                "SmNdis fallback requires exactly one connected SM2 adapter"
+            ) from exc
+        if (
+            dev.bus is None
+            or dev.address is None
+            or (devices[0].bus, devices[0].address) != (dev.bus, dev.address)
+        ):
+            raise Sm2DisconnectedError("SM2 device changed during Windows fallback") from exc
+        device = SmNdisUsbDevice.open()
+        logger.info("Opened SM2 via Windows SmNdis bulk transport")
+        return cls(device, close_device=device.close, discard_on_incomplete_exchange=True)
+
+    @classmethod
     def _open_claimed(
         cls,
         dev: PyUsbDevice,
@@ -324,36 +362,7 @@ class Sm2UsbTransport:
         try:
             intf_num, ep_out, ep_in, chunk_size = _claim_usb_device(dev)
         except Sm2DisconnectedError as exc:
-            # PyUSB maps LIBUSB_ERROR_NOT_SUPPORTED to NotImplementedError.
-            # Other backends may preserve the original libusb error code.
-            cause = exc.__cause__
-            unsupported = isinstance(cause, NotImplementedError) or (
-                getattr(cause, "backend_error_code", None) == -12
-            )
-            if sys.platform != "win32" or not unsupported:
-                raise
-            # libusb can enumerate an SM2 bound to SmNdis but cannot open it.
-            # The vendor control link is not mapped to libusb's bus/address;
-            # never guess which device to open when multiple adapters exist.
-            devices = find_sm2_usb_devices()
-            if len(devices) != 1:
-                raise Sm2DisconnectedError(
-                    "SmNdis fallback requires exactly one connected SM2 adapter"
-                ) from exc
-            if (getattr(dev, "idVendor", None), getattr(dev, "idProduct", None)) != (
-                SM2_USB_VID,
-                SM2_USB_PID,
-            ):
-                raise
-            if (
-                dev.bus is None
-                or dev.address is None
-                or (devices[0].bus, devices[0].address) != (dev.bus, dev.address)
-            ):
-                raise Sm2DisconnectedError("SM2 device changed during Windows fallback") from exc
-            device = SmNdisUsbDevice.open()
-            transport = cls(device, close_device=device.close, discard_on_incomplete_exchange=True)
-            logger.info("Opened SM2 via Windows SmNdis bulk transport")
+            transport = cls._open_windows_smndis_fallback(dev, exc)
         else:
             transport = cls(
                 dev,
@@ -363,13 +372,19 @@ class Sm2UsbTransport:
                 interface_number=intf_num,
                 owns_device=True,
             )
-        if sync_ping and not transport.sync_on_open(retries=ping_retries):
-            transport.close()
-            raise Sm2DisconnectedError(
-                "SM2 Pro USB endpoints did not respond to 0x86 sync ping. "
-                "Ensure external 12V power is supplied on OBD pin 16 so the "
-                "application firmware boots."
-            )
+        if sync_ping:
+            try:
+                synced = transport.sync_on_open(retries=ping_retries)
+            except BaseException:
+                transport.close()
+                raise
+            if not synced:
+                transport.close()
+                raise Sm2DisconnectedError(
+                    "SM2 Pro USB endpoints did not respond to 0x86 sync ping. "
+                    "Ensure external 12V power is supplied on OBD pin 16 so the "
+                    "application firmware boots."
+                )
         return transport
 
     @classmethod
@@ -396,6 +411,9 @@ class Sm2UsbTransport:
             except Sm2Error:
                 transport.close()
                 continue
+            except BaseException:
+                transport.close()
+                raise
             if str(info.serial_number) == serial:
                 return transport
             transport.close()
@@ -637,17 +655,24 @@ class Sm2UsbTransport:
         if token is None:
             tick = int(self._clock() * 1000) & 0xFFFFFFFF
             token = struct.pack(">I", tick)
-        try:
-            reply = self.transact(Opcode.ECHO, token, timeout_s=timeout_s)
-        except Sm2Error:
-            return False
-        return reply == token
+        with self._lock:
+            try:
+                reply = self.transact(Opcode.ECHO, token, timeout_s=timeout_s)
+            except Sm2Error:
+                return False
+            if reply != token:
+                if self._discard_on_incomplete_exchange:
+                    self.close()
+                return False
+            return True
 
     def sync_on_open(self, *, retries: int = 3, retry_delay_s: float = 0.3) -> bool:
         """Synchronize the bulk pipe on open via ``0x86`` echo + halt clear (``FUN_100076f0``)."""
         for attempt in range(max(1, int(retries))):
             if self.ping(timeout_s=0.5):
                 return True
+            if self._closed:
+                return False
             self._clear_halts()
             if attempt + 1 < retries:
                 self._sleep(retry_delay_s)
