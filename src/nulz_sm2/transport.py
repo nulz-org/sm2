@@ -48,7 +48,7 @@ from nulz_sm2.protocol import (
 from nulz_sm2.win_ndis import SmNdisUsbDevice
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 
 logger = logging.getLogger("nulz_sm2.transport")
 
@@ -259,8 +259,12 @@ def _claim_usb_device(dev: PyUsbDevice) -> tuple[int, int, int, int]:
                 dev.detach_kernel_driver(intf_num)
         usb.util.claim_interface(dev, intf_num)
     except Sm2Error:
+        with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+            usb.util.dispose_resources(dev)
         raise
     except (usb.core.USBError, OSError, ValueError, NotImplementedError) as exc:
+        with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+            usb.util.dispose_resources(dev)
         raise Sm2DisconnectedError(f"failed to claim SM2 Pro USB interface: {exc}") from exc
     return intf_num, ep_out, ep_in, chunk_size
 
@@ -278,6 +282,7 @@ class Sm2UsbTransport:
         interface_number: int | None = None,
         owns_device: bool = False,
         close_device: Callable[[], None] | None = None,
+        discard_on_incomplete_exchange: bool = False,
         send_async_continue: bool = False,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -290,6 +295,7 @@ class Sm2UsbTransport:
         self._interface_number = interface_number
         self._owns_device = owns_device
         self._close_device = close_device
+        self._discard_on_incomplete_exchange = discard_on_incomplete_exchange
         # Verified from sm2lib.dll FUN_10008000 / FUN_100076f0: over USB (PID 0x0001),
         # unsolicited 0xFE packets are followed directly by another Bulk IN read without
         # sending 0xFC; 0xFC continuation is only used on BT / Wi-Fi transports.
@@ -339,10 +345,14 @@ class Sm2UsbTransport:
                 SM2_USB_PID,
             ):
                 raise
-            if (devices[0].bus, devices[0].address) != (dev.bus, dev.address):
+            if (
+                dev.bus is None
+                or dev.address is None
+                or (devices[0].bus, devices[0].address) != (dev.bus, dev.address)
+            ):
                 raise Sm2DisconnectedError("SM2 device changed during Windows fallback") from exc
             device = SmNdisUsbDevice.open()
-            transport = cls(device, close_device=device.close)
+            transport = cls(device, close_device=device.close, discard_on_incomplete_exchange=True)
             logger.info("Opened SM2 via Windows SmNdis bulk transport")
         else:
             transport = cls(
@@ -516,6 +526,26 @@ class Sm2UsbTransport:
             self.last_fifo_status = events.fifo_status
         return events
 
+    @contextlib.contextmanager
+    def _exchange_guard(self) -> Generator[None]:
+        # SmNdis has no verified in-place pipe recovery. A request can be
+        # delivered before a Python-side deadline or framing failure even if
+        # no individual IOCTL failed. Do not leave that session reusable.
+        try:
+            yield
+        except Sm2Error as exc:
+            if self._discard_on_incomplete_exchange:
+                self.close()
+                if not isinstance(exc, Sm2DisconnectedError):
+                    raise Sm2DisconnectedError(
+                        f"SM2 exchange incomplete; reconnect the adapter: {exc}"
+                    ) from exc
+            raise
+        except BaseException:
+            if self._discard_on_incomplete_exchange:
+                self.close()
+            raise
+
     def transact(
         self,
         opcode: int,
@@ -530,7 +560,7 @@ class Sm2UsbTransport:
 
         req_frame = encode_packet(op, payload)
 
-        with self._lock:
+        with self._lock, self._exchange_guard():
             deadline = self._clock() + max(0.001, float(timeout_s))
             self._write_raw(
                 req_frame,
@@ -568,13 +598,17 @@ class Sm2UsbTransport:
                         )
                     continue
 
-                raise_for_status(status, opcode=op)
-                return resp_payload
+                break
+
+        # A complete adapter status reply (including ECU timeout) is not a
+        # transport failure: the transaction boundary is known.
+        raise_for_status(status, opcode=op)
+        return resp_payload
 
     def poll_async_events(self, *, timeout_s: float = 0.5) -> AsyncEvents:
         """Drain queued async events from the adapter using ``0xFD``."""
         merged = AsyncEvents()
-        with self._lock:
+        with self._lock, self._exchange_guard():
             deadline = self._clock() + max(0.001, float(timeout_s))
             while True:
                 self._write_raw(
