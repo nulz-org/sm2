@@ -38,8 +38,11 @@ connected, disconnect other devices; the fallback does not guess the mapping
 between driver links and USB bus addresses. The vendor driver can exceed a
 caller-specified USB timeout. If a pending request misses that deadline, the
 connection is discarded immediately and the driver handle is closed after
-the outstanding operation drains. Reconnect rather than reusing an
-in-flight transaction.
+the outstanding operation drains. A failed or cancelled bulk transfer also
+invalidates the stream, as does an incomplete request/reply exchange. An old
+reply must never be mistaken for a new one. A complete adapter status reply
+(such as ECU response timeout) does not invalidate the connection.
+Reconnect rather than reusing a failed transport transaction.
 
 ## Quick examples
 

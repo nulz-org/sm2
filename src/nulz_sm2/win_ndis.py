@@ -9,8 +9,10 @@ from __future__ import annotations
 import ctypes as ct
 import logging
 import re
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from ctypes import wintypes
+from queue import Queue
+from threading import Lock, Thread
 from typing import Protocol
 
 from nulz_sm2.errors import Sm2DisconnectedError, Sm2ProtocolError, Sm2TimeoutError
@@ -207,12 +209,21 @@ def select_sm2_device_name(names: list[str]) -> str:
 
 
 class SmNdisUsbDevice:
-    """Minimal bulk pipe interface for the shared SM2 packet transport."""
+    """Minimal bulk pipe interface for the shared SM2 packet transport.
+
+    One worker owns the handle until all outstanding native I/O has drained.
+    The caller may abandon a failed session but cannot reuse its byte stream.
+    """
 
     def __init__(self, api: _PipeApi, handle: int) -> None:
-        self._api = api
-        self._handle: int | None = handle
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smndis")
+        self._requests: Queue[tuple[int, bytearray, int, Future[int]] | None] = Queue()
+        self._lock = Lock()
+        self._closed = False
+        # The driver can block inside DeviceIoControl beyond its advertised
+        # overlapped deadline. A stuck vendor driver must not hold Python's
+        # interpreter shutdown hostage (ThreadPoolExecutor joins at exit).
+        self._worker = Thread(target=self._serve, args=(api, handle), name="smndis", daemon=True)
+        self._worker.start()
 
     @classmethod
     def open(cls, *, api: _PipeApi | None = None) -> SmNdisUsbDevice:
@@ -222,42 +233,66 @@ class SmNdisUsbDevice:
             handle = backend.open(name)
         except OSError as exc:
             raise Sm2DisconnectedError(f"cannot open Windows Scanmatik USB driver: {exc}") from exc
-        return cls(backend, handle)
+        try:
+            return cls(backend, handle)
+        except BaseException:
+            backend.close(handle)
+            raise
+
+    def _serve(self, api: _PipeApi, handle: int) -> None:
+        try:
+            while (request := self._requests.get()) is not None:
+                code, buffer, timeout_ms, future = request
+                try:
+                    result = api.ioctl(handle, code, buffer, timeout_ms)
+                except Exception as exc:  # noqa: BLE001 - relay worker failures to caller
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+        finally:
+            try:
+                api.close(handle)
+            except OSError:
+                logger.exception("Failed to close SmNdis handle")
+
+    def _stop(self) -> None:
+        # Called under _lock. The sentinel is consumed only after the current
+        # IOCTL returns, so native buffers and handle stay alive until then.
+        self._closed = True
+        self._requests.put(None)
 
     def _ioctl(self, code: int, buffer: bytearray, timeout: int | None) -> int:
-        handle = self._handle
-        if handle is None:
-            raise Sm2DisconnectedError("SmNdis device is closed; reconnect the adapter")
-        timeout_ms = max(1, timeout or 1000)
-        future = self._executor.submit(self._api.ioctl, handle, code, buffer, timeout_ms)
-        try:
-            return future.result(timeout=timeout_ms / 1000)
-        except TimeoutError as exc:
-            # SmNdis can complete its IOCTL synchronously after a fixed driver
-            # timeout (~10 s on v1.00.00.18). Never let the caller issue another
-            # command while that request may still be touching the wire.
-            self._handle = None
-
-            def close_after_drain(_done: Future[int]) -> None:
-                try:
-                    self._api.close(handle)
-                except OSError:
-                    logger.exception("Failed to close drained SmNdis handle")
-
-            future.add_done_callback(close_after_drain)
-            self._executor.shutdown(wait=False, cancel_futures=True)
-            raise Sm2DisconnectedError(
-                "SmNdis missed the USB deadline; connection discarded while the driver "
-                "drains its pending request. Reconnect once the driver releases the device."
-            ) from exc
-        except OSError as exc:
-            # ERROR_SEM_TIMEOUT, ERROR_OPERATION_ABORTED after external cancellation
-            # and ERROR_TIMEOUT translate to the packet engine's timeout type.
-            if getattr(exc, "winerror", None) in (121, 995, 1460):
-                raise Sm2TimeoutError(f"SmNdis bulk transfer timed out: {exc}") from exc
-            if getattr(exc, "winerror", None) in (6, 1167, 31):
-                raise Sm2DisconnectedError(f"SmNdis device disconnected: {exc}") from exc
-            raise
+        with self._lock:
+            if self._closed:
+                raise Sm2DisconnectedError("SmNdis device is closed; reconnect the adapter")
+            timeout_ms = max(1, timeout or 1000)
+            future: Future[int] = Future()
+            self._requests.put((code, buffer, timeout_ms, future))
+            try:
+                count = future.result(timeout=timeout_ms / 1000)
+            except TimeoutError as exc:
+                self._stop()
+                raise Sm2DisconnectedError(
+                    "SmNdis missed the USB deadline; connection discarded while the driver "
+                    "drains its pending request. Reconnect once the driver releases the device."
+                ) from exc
+            except Exception as exc:
+                # Even a completed cancellation may have consumed a partial
+                # reply or delivered a command. SM2 has no transaction ID;
+                # retrying on this stream could accept an old reply.
+                self._stop()
+                raise Sm2DisconnectedError(
+                    f"SmNdis bulk transfer failed; reconnect the adapter: {exc}"
+                ) from exc
+            except BaseException:
+                self._stop()
+                raise
+            if code == _IOCTL_BULK_IN and not 0 < count <= len(buffer):
+                self._stop()
+                raise Sm2DisconnectedError(
+                    f"SmNdis invalid Bulk IN byte count ({count}); reconnect the adapter"
+                )
+            return count
 
     def write(self, endpoint: int, data: bytes, timeout: int | None = None) -> int:
         if endpoint != 0x02:
@@ -271,14 +306,11 @@ class SmNdisUsbDevice:
             raise Sm2ProtocolError("invalid SM2 Bulk IN endpoint or buffer size")
         buffer = bytearray(size_or_buffer)
         count = self._ioctl(_IOCTL_BULK_IN, buffer, timeout)
-        if count == 0:
-            raise Sm2TimeoutError("SmNdis Bulk IN returned no data")
-        if not 0 <= count <= len(buffer):
-            raise Sm2ProtocolError(f"invalid SmNdis byte count: {count}")
         return bytes(buffer[:count])
 
     def close(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is not None:
-            self._executor.shutdown(wait=True, cancel_futures=True)
-            self._api.close(handle)
+        with self._lock:
+            if self._closed:
+                return
+            self._stop()
+        self._worker.join()
