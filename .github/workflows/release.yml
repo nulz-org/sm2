@@ -37,15 +37,19 @@ jobs:
         run: make check
 
   test:
-    name: Test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-24.04
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04]
         python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: windows-2025
+            python-version: "3.11"
     steps:
       - uses: actions/checkout@v7
         with:
