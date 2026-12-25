@@ -60,7 +60,7 @@ build:
 		test "$${#wheels[@]}" -eq 1; \
 		test "$${#sdists[@]}" -eq 1; \
 		expected_version="$$("$$UV" run --no-project python -c '\''import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"])'\'')"; \
-		smoke_code='\''import importlib.metadata, os, nulz_sm2 as sm2; expected = os.environ["EXPECTED_VERSION"]; actual = importlib.metadata.version("nulz-sm2"); assert actual == expected, f"{actual} != {expected}"; assert hasattr(sm2, "Sm2Device"); assert hasattr(sm2, "Sm2CanBus")'\''; \
+		smoke_code='\''import importlib.metadata, os, nulz_sm2 as sm2; expected = os.environ["EXPECTED_VERSION"]; actual = importlib.metadata.version("nulz-sm2"); assert actual == expected, f"{actual} != {expected}"; assert sm2.__version__ == expected, f"{sm2.__version__} != {expected}"; assert hasattr(sm2, "Sm2Device"); assert hasattr(sm2, "Sm2CanBus")'\''; \
 		EXPECTED_VERSION="$${expected_version}" "$$UV" run --isolated --no-project --with "$${wheels[0]}" python -c "$${smoke_code}"; \
 		EXPECTED_VERSION="$${expected_version}" "$$UV" run --isolated --no-project --with "$${sdists[0]}" python -c "$${smoke_code}"; \
 	'

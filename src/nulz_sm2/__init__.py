@@ -1,5 +1,7 @@
 """Native macOS / user-space Python driver for Scanmatik 2 / 2 Pro (SM2 Pro)."""
 
+__version__ = "0.1.2"
+
 from nulz_sm2.can_bus import Sm2CanBus
 from nulz_sm2.channels import Sm2IsoTpChannel, Sm2KLineChannel
 from nulz_sm2.config import (
@@ -169,6 +171,7 @@ __all__ = [
     "UsbDeviceLike",
     "VoltageReading",
     "VprogConfig",
+    "__version__",
     "append_kline_checksum",
     "can_frame_block_count",
     "compute_header_checksum",
