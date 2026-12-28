@@ -29,11 +29,9 @@ from nulz_sm2._usb_io import (
     Sm2Transport,
     UsbDeviceLike,
     discover_bulk_endpoints,
-    extract_usb_error_codes,
     is_idempotent_transaction,
     is_usb_disconnect_exc,
-    is_usb_io_error_exc,
-    is_usb_timeout_exc,
+    translate_usb_error,
 )
 from nulz_sm2._usb_io import (
     select_usb_device as _select_usb_device,
@@ -45,6 +43,7 @@ from nulz_sm2.errors import (
     Sm2ProtocolError,
     Sm2TimeoutError,
     Sm2UsbIoError,
+    SmStatus,
     raise_for_status,
 )
 from nulz_sm2.protocol import (
@@ -82,6 +81,10 @@ _DEFAULT_PIPE_RECOVERY_RETRIES = 3
 _DEFAULT_PIPE_RECOVERY_DELAY_S = 0.05
 _STALE_DRAIN_MAX_CHUNKS = 8
 _STALE_DRAIN_TIMEOUT_MS = 10
+_USB_RECOVERY_FAILED_MSG = (
+    "USB pipe recovery failed; verify the USB cable and "
+    "12V OBD power on pin 16, then reconnect the adapter."
+)
 
 
 def resolve_libusb_backend() -> object:
@@ -379,7 +382,11 @@ class Sm2UsbTransport:
         drain_size = (
             self._large_read_size if self._allow_large_can_shuttle_read else self.chunk_size
         )
-        for _ in range(_STALE_DRAIN_MAX_CHUNKS):
+        max_chunks = max(
+            _STALE_DRAIN_MAX_CHUNKS,
+            (HEADER_SIZE + MAX_PAYLOAD_SIZE + drain_size - 1) // drain_size + 1,
+        )
+        for _ in range(max_chunks):
             try:
                 chunk = self._read_raw_chunk(drain_size, timeout_ms=_STALE_DRAIN_TIMEOUT_MS)
             except Sm2TimeoutError:
@@ -400,21 +407,7 @@ class Sm2UsbTransport:
         except Sm2Error:
             raise
         except Exception as exc:
-            if is_usb_timeout_exc(exc):
-                raise Sm2TimeoutError(f"SM2 USB bulk OUT timed out ({len(data)} bytes)") from exc
-            if is_usb_disconnect_exc(exc):
-                raise Sm2DisconnectedError(
-                    f"SM2 USB device disconnected during write: {exc}"
-                ) from exc
-            if is_usb_io_error_exc(exc):
-                errno, backend_code = extract_usb_error_codes(exc)
-                raise Sm2UsbIoError(
-                    f"SM2 USB bulk OUT failed: {exc}",
-                    errno=errno,
-                    backend_error_code=backend_code,
-                    recovered=False,
-                ) from exc
-            raise Sm2Error(f"SM2 USB bulk OUT failed: {exc}") from exc
+            raise translate_usb_error(exc, is_write=True, size=len(data)) from exc
         if written != len(data):
             raise Sm2ProtocolError(f"short SM2 USB write: wrote {written} of {len(data)} bytes")
 
@@ -437,21 +430,7 @@ class Sm2UsbTransport:
         except Sm2Error:
             raise
         except Exception as exc:
-            if is_usb_timeout_exc(exc):
-                raise Sm2TimeoutError(f"SM2 USB bulk IN timed out (wanted {size} bytes)") from exc
-            if is_usb_disconnect_exc(exc):
-                raise Sm2DisconnectedError(
-                    f"SM2 USB device disconnected during read: {exc}"
-                ) from exc
-            if is_usb_io_error_exc(exc):
-                errno, backend_code = extract_usb_error_codes(exc)
-                raise Sm2UsbIoError(
-                    f"SM2 USB bulk IN failed: {exc}",
-                    errno=errno,
-                    backend_error_code=backend_code,
-                    recovered=False,
-                ) from exc
-            raise Sm2Error(f"SM2 USB bulk IN failed: {exc}") from exc
+            raise translate_usb_error(exc, is_write=False, size=size) from exc
         return bytes(raw)
 
     def _remaining_timeout_ms(self, deadline: float, context: str) -> int:
@@ -535,13 +514,13 @@ class Sm2UsbTransport:
                 self.close()
             raise
 
-    def _transact_locked(
+    def _exchange_locked(
         self,
         op: int,
         req_frame: bytes,
         *,
         timeout_s: float,
-    ) -> bytes:
+    ) -> tuple[int, bytes]:
         # CAN_SHUTTLE (0x1C) replies are always 24 + 16*B bytes (or 4-byte error),
         # which is never a multiple of 64 bytes on Full-Speed USB, so a single
         # Bulk IN read completes on the device's short packet without waiting for ZLP.
@@ -566,7 +545,7 @@ class Sm2UsbTransport:
                             f"expected 0xFE reply to 0xFD poll, got status 0x{status:02X}"
                         )
                     if not resp_payload:
-                        return b""
+                        return SmStatus.SUCCESS, b""
                     self._ingest_async_payload(resp_payload)
                     self._write_raw(
                         encode_packet(Opcode.ASYNC_POLL, b""),
@@ -588,12 +567,65 @@ class Sm2UsbTransport:
                         )
                     continue
 
-                break
+                return status, resp_payload
 
+    def _transact_locked(
+        self,
+        op: int,
+        req_frame: bytes,
+        *,
+        timeout_s: float,
+    ) -> bytes:
+        status, resp_payload = self._exchange_locked(op, req_frame, timeout_s=timeout_s)
         # A complete adapter status reply (including ECU timeout) is not a
         # transport failure: the transaction boundary is known.
         raise_for_status(status, opcode=op)
         return resp_payload
+
+    def _recover_pipe_locked(
+        self,
+        *,
+        retries: int = _DEFAULT_PIPE_RECOVERY_RETRIES,
+        retry_delay_s: float = _DEFAULT_PIPE_RECOVERY_DELAY_S,
+        count_io_recovery: bool = True,
+        reason: str = "I/O error",
+    ) -> bool:
+        if self._closed or self._discard_on_incomplete_exchange or self._recovering:
+            return False
+        self._recovering = True
+        try:
+            attempts = max(1, int(retries))
+            for attempt in range(attempts):
+                self._rx_leftover.clear()
+                if not self._clear_halts() or not self._drain_stale_in():
+                    return False
+                tick = (int(self._clock() * 1000) + attempt + 1) & 0xFFFFFFFF
+                token = struct.pack(">I", tick)
+                try:
+                    reply = self._transact_locked(
+                        Opcode.ECHO,
+                        encode_packet(Opcode.ECHO, token),
+                        timeout_s=0.3,
+                    )
+                except Sm2DisconnectedError:
+                    return False
+                except Sm2Error:
+                    reply = b""
+                if reply == token:
+                    if count_io_recovery:
+                        self._recovered_io_errors += 1
+                    logger.warning(
+                        "Recovered SM2 USB bulk pipe after transient %s (attempt %d/%d)",
+                        reason,
+                        attempt + 1,
+                        attempts,
+                    )
+                    return True
+                if attempt + 1 < attempts and retry_delay_s > 0.0:
+                    self._sleep(retry_delay_s)
+            return False
+        finally:
+            self._recovering = False
 
     def recover_pipe(
         self,
@@ -603,40 +635,7 @@ class Sm2UsbTransport:
     ) -> bool:
         """Clear USB bulk endpoint halts, flush stale IN bytes, and verify ``0x86`` echo."""
         with self._lock:
-            if self._closed or self._discard_on_incomplete_exchange or self._recovering:
-                return False
-            self._recovering = True
-            try:
-                attempts = max(1, int(retries))
-                for attempt in range(attempts):
-                    self._rx_leftover.clear()
-                    if not self._clear_halts() or not self._drain_stale_in():
-                        return False
-                    tick = (int(self._clock() * 1000) + attempt + 1) & 0xFFFFFFFF
-                    token = struct.pack(">I", tick)
-                    try:
-                        reply = self._transact_locked(
-                            Opcode.ECHO,
-                            encode_packet(Opcode.ECHO, token),
-                            timeout_s=0.3,
-                        )
-                    except Sm2DisconnectedError:
-                        return False
-                    except Sm2Error:
-                        reply = b""
-                    if reply == token:
-                        self._recovered_io_errors += 1
-                        logger.warning(
-                            "Recovered SM2 USB bulk pipe after transient I/O error (attempt %d/%d)",
-                            attempt + 1,
-                            attempts,
-                        )
-                        return True
-                    if attempt + 1 < attempts and retry_delay_s > 0.0:
-                        self._sleep(retry_delay_s)
-                return False
-            finally:
-                self._recovering = False
+            return self._recover_pipe_locked(retries=retries, retry_delay_s=retry_delay_s)
 
     def transact(
         self,
@@ -654,15 +653,12 @@ class Sm2UsbTransport:
 
         with self._lock:
             try:
-                return self._transact_locked(op, req_frame, timeout_s=timeout_s)
+                status, resp_payload = self._exchange_locked(op, req_frame, timeout_s=timeout_s)
             except Sm2UsbIoError as exc:
                 if self._discard_on_incomplete_exchange or self._recovering:
                     raise
-                if not self.recover_pipe():
-                    raise Sm2DisconnectedError(
-                        f"{exc}. USB pipe recovery failed; verify the USB cable and "
-                        "12V OBD power on pin 16, then reconnect the adapter."
-                    ) from exc
+                if not self._recover_pipe_locked():
+                    raise Sm2DisconnectedError(f"{exc}. {_USB_RECOVERY_FAILED_MSG}") from exc
                 if is_idempotent_transaction(op, payload):
                     try:
                         return self._transact_locked(op, req_frame, timeout_s=timeout_s)
@@ -679,6 +675,14 @@ class Sm2UsbTransport:
                     backend_error_code=exc.backend_error_code,
                     recovered=True,
                 ) from exc
+            except Sm2TimeoutError as exc:
+                if self._discard_on_incomplete_exchange or self._recovering:
+                    raise
+                if not self._recover_pipe_locked(count_io_recovery=False, reason="timeout"):
+                    raise Sm2DisconnectedError(f"{exc}. {_USB_RECOVERY_FAILED_MSG}") from exc
+                raise
+            raise_for_status(status, opcode=op)
+            return resp_payload
 
     def poll_async_events(self, *, timeout_s: float = 0.5) -> AsyncEvents:
         """Drain queued async events from the adapter using ``0xFD``."""

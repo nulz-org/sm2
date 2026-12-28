@@ -28,6 +28,7 @@ from nulz_sm2.config import (
     resolve_can_pin_mux,
 )
 from nulz_sm2.errors import (
+    Sm2DisconnectedError,
     Sm2Error,
     Sm2InvalidParameterError,
     Sm2StatusError,
@@ -102,6 +103,7 @@ class Sm2Device:
         self.config = AdapterConfig()
         self.device_info: DeviceInfo | None = None
         self.last_fifo_status: FifoStatus = FifoStatus()
+        self._has_fifo_status = False
         self._can_ts_pacer = CanBatchTimestampPacer(clock=clock, wall_clock=wall_clock)
         self._empty_shuttle_req_cache: dict[tuple[int, int], bytes] = {}
         self._active_streams: weakref.WeakSet[Sm2CanStream] = weakref.WeakSet()
@@ -143,7 +145,9 @@ class Sm2Device:
         self.close()
 
     def close(self) -> None:
-        for stream in list(self._active_streams):
+        with self._lock:
+            streams_to_close = list(self._active_streams)
+        for stream in streams_to_close:
             with contextlib.suppress(Sm2Error):
                 stream.close()
         with self._lock:
@@ -213,6 +217,7 @@ class Sm2Device:
             status = decode_fifo_status(resp_52, 0)
             self.config = target
             self.last_fifo_status = status
+            self._has_fifo_status = True
             set_single = getattr(self.transport, "set_can_shuttle_single_read", None)
             if callable(set_single):
                 single_ok = (
@@ -238,6 +243,7 @@ class Sm2Device:
             # (can0_tx_free, can0_rx_queued) reply for 0x53 rather than a full 20-byte block.
             if len(resp) >= FIFO_STATUS_SIZE:
                 status = decode_fifo_status(resp, 0)
+                self._has_fifo_status = True
             elif len(resp) >= 4:
                 can0_tx_free, can0_rx_queued = struct.unpack_from("<HH", resp, 0)
                 status = dataclasses.replace(
@@ -245,6 +251,7 @@ class Sm2Device:
                     can0_tx_free=int(can0_tx_free),
                     can0_rx_queued=int(can0_rx_queued),
                 )
+                self._has_fifo_status = True
             else:
                 status = self.last_fifo_status
             self.last_fifo_status = status
@@ -348,18 +355,24 @@ class Sm2Device:
             else:
                 candidate.can2 = bus_cfg
             self.commit_config(candidate, timeout_s=timeout_s)
-            self._can_ts_pacer.reset_bus(resolved_bus, preserve_monotonic_floor=False)
+            self._can_ts_pacer.reset_bus(resolved_bus, preserve_monotonic_floor=True)
             return resolved_bus
 
     def disable_can(self, bus_idx: int, *, timeout_s: float = 2.0) -> FifoStatus:
         """Disable CAN controller ``bus_idx``."""
+        with self._lock:
+            _ = self.config.can_bus(bus_idx)
+            streams_to_close = [s for s in self._active_streams if s.bus_idx == bus_idx]
+        for stream in streams_to_close:
+            with contextlib.suppress(Sm2Error):
+                stream.close()
         with self._lock:
             candidate = copy.deepcopy(self.config)
             candidate.can_bus(bus_idx).enabled = False
             candidate.can_bus(bus_idx).filters.clear()
             candidate.can_bus(bus_idx).periodic_messages.clear()
             status = self.commit_config(candidate, timeout_s=timeout_s)
-            self._can_ts_pacer.reset_bus(bus_idx, preserve_monotonic_floor=False)
+            self._can_ts_pacer.reset_bus(bus_idx, preserve_monotonic_floor=True)
             return status
 
     def open_can_stream(  # noqa: PLR0913
@@ -375,19 +388,33 @@ class Sm2Device:
         clock: Callable[[], float] | None = None,
     ) -> Sm2CanStream:
         """Start a dedicated background ``0x1C`` CAN streaming worker for ``bus_idx``."""
-        stream = Sm2CanStream(
-            self,
-            bus_idx,
-            max_rx_frames=max_rx_frames,
-            rx_queue_size=rx_queue_size,
-            idle_poll_interval_s=idle_poll_interval_s,
-            shuttle_timeout_s=shuttle_timeout_s,
-            max_consecutive_transient=max_consecutive_transient,
-            include_status_events=include_status_events,
-            clock=clock,
-        )
-        self._active_streams.add(stream)
-        return stream
+        if bus_idx not in (0, 1, 2):
+            raise Sm2InvalidParameterError(f"invalid CAN bus index {bus_idx}; expected 0, 1, or 2")
+        with self._lock:
+            if self._closed:
+                raise Sm2DisconnectedError("SM2 device is closed")
+            if not self.config.can_bus(bus_idx).enabled:
+                raise Sm2InvalidParameterError(
+                    f"CAN bus {bus_idx} is not enabled; call configure_can() first"
+                )
+            for existing in list(self._active_streams):
+                if existing.bus_idx == bus_idx and existing.is_running:
+                    raise Sm2InvalidParameterError(
+                        f"CAN bus {bus_idx} already has an active Sm2CanStream"
+                    )
+            stream = Sm2CanStream(
+                self,
+                bus_idx,
+                max_rx_frames=max_rx_frames,
+                rx_queue_size=rx_queue_size,
+                idle_poll_interval_s=idle_poll_interval_s,
+                shuttle_timeout_s=shuttle_timeout_s,
+                max_consecutive_transient=max_consecutive_transient,
+                include_status_events=include_status_events,
+                clock=clock,
+            )
+            self._active_streams.add(stream)
+            return stream
 
     def can_shuttle(
         self,
@@ -412,6 +439,7 @@ class Sm2Device:
             now_wall = self._wall_clock()
             status, raw_rx_frames = decode_can_shuttle_response(resp, bus_idx=bus_idx)
             self.last_fifo_status = status
+            self._has_fifo_status = True
             buffered = self.transport.drain_can_rx(bus_idx)
             if buffered:
                 self._can_ts_pacer.observe_frames(bus_idx, buffered)
@@ -691,6 +719,7 @@ class Sm2Device:
             resp = self.transport.transact(Opcode.SUART_SHUTTLE, req, timeout_s=timeout_s)
             status, words = decode_suart_shuttle_response(resp)
             self.last_fifo_status = status
+            self._has_fifo_status = True
             buffered = self.transport.drain_suart_rx()
             return status, buffered + words
 

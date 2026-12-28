@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import usb.core
 import usb.util
 
-from nulz_sm2.errors import Sm2DisconnectedError, Sm2InvalidParameterError
+from nulz_sm2.errors import (
+    Sm2DisconnectedError,
+    Sm2Error,
+    Sm2InvalidParameterError,
+    Sm2TimeoutError,
+    Sm2UsbIoError,
+)
 from nulz_sm2.protocol import DEFAULT_USB_CHUNK_SIZE, HEADER_SIZE, AsyncEvents, Opcode, Sm2CanFrame
 
 if TYPE_CHECKING:
@@ -123,6 +129,27 @@ def extract_usb_error_codes(exc: Exception) -> tuple[int | None, int | None]:
         else None
     )
     return errno, backend
+
+
+def translate_usb_error(exc: Exception, *, is_write: bool, size: int) -> Sm2Error:
+    """Classify a backend USB write/read exception into the SM2 error hierarchy."""
+    if is_usb_timeout_exc(exc):
+        if is_write:
+            return Sm2TimeoutError(f"SM2 USB bulk OUT timed out ({size} bytes)")
+        return Sm2TimeoutError(f"SM2 USB bulk IN timed out (wanted {size} bytes)")
+    direction = "write" if is_write else "read"
+    pipe = "OUT" if is_write else "IN"
+    if is_usb_disconnect_exc(exc):
+        return Sm2DisconnectedError(f"SM2 USB device disconnected during {direction}: {exc}")
+    if is_usb_io_error_exc(exc):
+        errno, backend_code = extract_usb_error_codes(exc)
+        return Sm2UsbIoError(
+            f"SM2 USB bulk {pipe} failed: {exc}",
+            errno=errno,
+            backend_error_code=backend_code,
+            recovered=False,
+        )
+    return Sm2Error(f"SM2 USB bulk {pipe} failed: {exc}")
 
 
 def is_idempotent_transaction(opcode: int, payload: bytes) -> bool:

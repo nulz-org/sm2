@@ -20,6 +20,7 @@ from nulz_sm2.config import GlobalFlags
 from nulz_sm2.device import Sm2Device
 from nulz_sm2.errors import (
     Sm2DisconnectedError,
+    Sm2InvalidParameterError,
     Sm2TimeoutError,
     Sm2UsbIoError,
     SmStatus,
@@ -731,4 +732,145 @@ class TestSm2CanStream:
         assert len(fw.sent_can_frames) == 4
         # At least two concurrent sends rode together in a single 0x1C shuttle.
         assert max(fw.tx_shuttle_batch_sizes) >= 2
+        dev.close()
+
+    def test_transport_timeout_resyncs_full_4kb_stale_pipe_and_escalates_dead_adapter(self):
+        fw = _StreamingMockFirmware(single_packet_replies=False)
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        dev.configure_can(bitrate=500_000, pins=(6, 14))
+        # Force 64-byte Bulk IN chunks (as when ASYNC_EVENTS or SUART is enabled).
+        tr.set_can_shuttle_single_read(enabled=False)
+
+        # Queue 4096 bytes (> 8*64=512B) of stale bytes after a Bulk IN timeout.
+        fw.read_errors.append(TimeoutError("mock USB bulk IN timed out"))
+        fw.pending_reads.append(b"\xaa" * 4096)
+        with pytest.raises(Sm2TimeoutError):
+            dev.can_shuttle(0)
+        assert tr.recovered_io_errors == 0
+        assert fw.echo_calls >= 1
+
+        # Pipe is fully drained and synchronized: next frame arrives intact.
+        fw.push_rx_frame(0, Sm2CanFrame(0x321, b"\xde\xad"))
+        _st, frames = dev.can_shuttle(0)
+        assert [(f.arbitration_id, f.data) for f in frames] == [(0x321, b"\xde\xad")]
+
+        # If echo recovery also fails after a timeout, escalate to Sm2DisconnectedError.
+        fw.fail_echo_forever = True
+        fw.read_errors.append(TimeoutError("mock USB bulk IN timed out"))
+        with pytest.raises(Sm2DisconnectedError, match="USB pipe recovery failed"):
+            dev.can_shuttle(0)
+        dev.close()
+
+    def test_stream_repeated_timeouts_escalate_to_disconnected(self):
+        fw = _StreamingMockFirmware()
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        bus_idx = dev.configure_can(bitrate=500_000, pins=(6, 14))
+
+        def _always_timeout(*_args: Any, **_kwargs: Any) -> Any:
+            raise Sm2TimeoutError("SM2 USB bulk IN timed out")
+
+        dev.can_shuttle = _always_timeout  # type: ignore[method-assign]
+
+        with dev.open_can_stream(
+            bus_idx,
+            idle_poll_interval_s=0.001,
+            max_consecutive_transient=2,
+        ) as stream:
+            with pytest.raises(Sm2DisconnectedError, match="timed out repeatedly"):
+                _drain_stream_until_disconnect(stream)
+            assert stream.stats().transient_timeouts == 2
+        dev.close()
+
+    def test_stream_invariants_disable_can_and_flush_epoch_race(self):
+        fw = _StreamingMockFirmware()
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        bus_idx = dev.configure_can(bitrate=500_000, pins=(6, 14))
+
+        # Disabled bus and duplicate active stream on the same bus are rejected.
+        with pytest.raises(Sm2InvalidParameterError, match="not enabled"):
+            dev.open_can_stream(1)
+
+        stream = dev.open_can_stream(bus_idx, idle_poll_interval_s=0.001)
+        with pytest.raises(Sm2InvalidParameterError, match="already has an active"):
+            dev.open_can_stream(bus_idx)
+
+        # In-flight pre-flush batch tagged with an old epoch is dropped after flush().
+        old_epoch = stream._flush_epoch
+        stream.flush()
+        assert stream._flush_epoch == old_epoch + 1
+        assert stream._enqueue_rx_frames([Sm2CanFrame(0x555, b"\x00")], epoch=old_epoch) == 0
+        assert stream.recv_batch(max_frames=8, timeout_s=0.0) == []
+
+        # disable_can() cleanly closes active streams for that bus without deadlocking.
+        dev.disable_can(bus_idx)
+        assert not stream.is_running
+        dev.close()
+
+    def test_configure_can_and_disable_can_preserve_monotonic_floor(self):
+        now_mono = [100.0]
+        now_wall = [1_700_000_000.0]
+        fw = _StreamingMockFirmware()
+        tr = Sm2UsbTransport(
+            fw,
+            clock=lambda: now_mono[0],
+            wall_clock=lambda: now_wall[0],
+            sleep=lambda _s: None,
+        )
+        dev = Sm2Device(
+            tr,
+            clock=lambda: now_mono[0],
+            wall_clock=lambda: now_wall[0],
+            sleep=lambda _s: None,
+        )
+        bus_idx = dev.configure_can(bitrate=500_000, pins=(6, 14))
+        fw.push_rx_frame(bus_idx, Sm2CanFrame(0x100, b"\x01" * 8))
+        _st1, b1 = dev.can_shuttle(bus_idx)
+        assert b1[0].monotonic_s == pytest.approx(100.0)
+
+        # Reconfigure filters and receive 20 frames only 2 ms later (nominal spread > 2 ms).
+        dev.configure_can(bitrate=500_000, pins=(6, 14))
+        now_mono[0] = 100.002
+        now_wall[0] = 1_700_000_000.002
+        for i in range(20):
+            fw.push_rx_frame(bus_idx, Sm2CanFrame(0x101, bytes([i]) * 8))
+        _st2, b2 = dev.can_shuttle(bus_idx)
+        assert len(b2) == 20
+        assert all((f.monotonic_s or 0.0) >= 100.0 for f in b2)
+        assert all(f.timestamp_s >= b1[0].timestamp_s for f in b2)
+        assert all(
+            (b.monotonic_s or 0.0) > (a.monotonic_s or 0.0) for a, b in itertools.pairwise(b2)
+        )
+
+        # disable_can + re-configure also preserves monotonic floor.
+        dev.disable_can(bus_idx)
+        dev.configure_can(bitrate=500_000, pins=(6, 14))
+        now_mono[0] = 100.003
+        now_wall[0] = 1_700_000_000.003
+        for i in range(10):
+            fw.push_rx_frame(bus_idx, Sm2CanFrame(0x102, bytes([i]) * 8))
+        _st3, b3 = dev.can_shuttle(bus_idx)
+        assert all((f.monotonic_s or 0.0) >= 100.002 for f in b3)
+        assert all(f.timestamp_s >= b2[-1].timestamp_s for f in b3)
+        dev.close()
+
+    def test_stream_respects_tx_backpressure_when_tx_free_zero_from_start(self):
+        fw = _StreamingMockFirmware()
+        fw.can0_tx_free_override = 0
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        bus_idx = dev.configure_can(bitrate=500_000, pins=(6, 14))
+
+        with dev.open_can_stream(bus_idx, idle_poll_interval_s=0.001) as stream:
+            with pytest.raises(Sm2TimeoutError, match="TX FIFO full"):
+                stream.send(Sm2CanFrame(0x7E0, b"\x01\x02"), timeout_s=0.05)
+            assert fw.sent_can_frames == []
+            assert stream.is_running
+
+            fw.can0_tx_free_override = 16
+            stream.send(Sm2CanFrame(0x7E0, b"\x03\x04"), timeout_s=0.5)
+            assert len(fw.sent_can_frames) == 1
+            assert fw.sent_can_frames[0][1].data == b"\x03\x04"
         dev.close()

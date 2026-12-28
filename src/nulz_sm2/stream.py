@@ -29,7 +29,7 @@ from nulz_sm2.protocol import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from nulz_sm2.device import Sm2Device
 
@@ -287,11 +287,18 @@ class Sm2CanStream:
         self._rx_lock = threading.Lock()
         self._rx_cond = threading.Condition(self._rx_lock)
         self._rx_queue: deque[Sm2CanFrame] = deque()
+        self._flush_epoch = 0
 
         self._tx_lock = threading.Lock()
         self._tx_cond = threading.Condition(self._tx_lock)
         self._tx_pending: deque[_TxSubmission] = deque()
-        self._tx_free_known = device.last_fifo_status.can_tx_free(self.bus_idx) > 0
+        self._tx_free_known = bool(
+            getattr(
+                device,
+                "_has_fifo_status",
+                device.last_fifo_status.can_tx_free(self.bus_idx) > 0,
+            )
+        )
 
         self._stats_lock = threading.Lock()
         self._shuttle_count = 0
@@ -363,6 +370,15 @@ class Sm2CanStream:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
+    @contextlib.contextmanager
+    def _device_lock(self) -> Generator[None]:
+        lock = getattr(self.device, "_lock", None)
+        if lock is not None:
+            with lock:
+                yield
+        else:
+            yield
+
     def flush(self) -> None:
         """Clear both adapter hardware CAN RX FIFO and host stream RX queue."""
         clear_bit = (
@@ -370,9 +386,11 @@ class Sm2CanStream:
             FifoClearMask.CAN1_RX,
             FifoClearMask.CAN2_RX,
         )[self.bus_idx]
-        self.device.clear_fifos(clear_bit)
-        with self._rx_cond:
-            self._rx_queue.clear()
+        with self._device_lock():
+            self.device.clear_fifos(clear_bit)
+            with self._rx_cond:
+                self._flush_epoch += 1
+                self._rx_queue.clear()
 
     def _normalize_tx_frames(
         self, frames: Sm2CanFrame | Sequence[Sm2CanFrame]
@@ -487,7 +505,12 @@ class Sm2CanStream:
                 used_blocks += head.blocks
         return taken_subs, taken_frames
 
-    def _enqueue_rx_frames(self, frames: Sequence[Sm2CanFrame]) -> int:
+    def _enqueue_rx_frames(
+        self,
+        frames: Sequence[Sm2CanFrame],
+        *,
+        epoch: int | None = None,
+    ) -> int:
         if not frames:
             return 0
         accepted = (
@@ -499,6 +522,8 @@ class Sm2CanStream:
             return 0
         dropped = 0
         with self._rx_cond:
+            if epoch is not None and epoch != self._flush_epoch:
+                return 0
             overflow = (len(self._rx_queue) + len(accepted)) - self._rx_queue_size
             if overflow > 0:
                 pop = self._rx_queue.popleft
@@ -546,8 +571,7 @@ class Sm2CanStream:
     ) -> float:
         now = self._clock()
         gap = (now - last_shuttle_mono) if last_shuttle_mono is not None else 0.0
-        if status.can_tx_free(self.bus_idx) > 0:
-            self._tx_free_known = True
+        self._tx_free_known = True
         with self._stats_lock:
             self._shuttle_count += 1
             self._rx_frame_count += rx_count
@@ -573,7 +597,11 @@ class Sm2CanStream:
                 self._transient_timeouts += 1
             if updated < self._max_consecutive_transient:
                 return True, updated
-            self._fail_terminal(exc, ())
+            escalated = Sm2DisconnectedError(
+                f"SM2 CAN{self.bus_idx} stream timed out repeatedly ({exc}); verify the USB cable "
+                "and 12V OBD power on pin 16, then reconnect the adapter."
+            )
+            self._fail_terminal(escalated, ())
             return False, updated
 
         if isinstance(exc, Sm2UsbIoError) and exc.recovered:
@@ -612,12 +640,15 @@ class Sm2CanStream:
         while not self._stop.is_set():
             tx_subs, tx_frames = self._pop_tx_batch()
             try:
-                status, rx_frames = self.device.can_shuttle(
-                    self.bus_idx,
-                    tx_frames,
-                    max_rx_frames=self._max_rx_frames,
-                    timeout_s=self._shuttle_timeout_s,
-                )
+                with self._device_lock():
+                    with self._rx_cond:
+                        epoch = self._flush_epoch
+                    status, rx_frames = self.device.can_shuttle(
+                        self.bus_idx,
+                        tx_frames,
+                        max_rx_frames=self._max_rx_frames,
+                        timeout_s=self._shuttle_timeout_s,
+                    )
             except Sm2Error as exc:
                 if self._stop.is_set():
                     for sub in tx_subs:
@@ -638,7 +669,7 @@ class Sm2CanStream:
             for sub in tx_subs:
                 sub.done.set()
 
-            enqueued = self._enqueue_rx_frames(rx_frames)
+            enqueued = self._enqueue_rx_frames(rx_frames, epoch=epoch)
             last_shuttle_mono = self._record_shuttle_success(
                 status=status,
                 rx_count=enqueued,
