@@ -409,6 +409,7 @@ class Sm2CanFrame:
     ext_addr_flag: bool = False
     bus_idx: int = 0
     timestamp_s: float = 0.0
+    monotonic_s: float | None = None
 
     @property
     def status_event_type(self) -> CanStatusEventType | None:
@@ -465,13 +466,14 @@ def encode_can_frame_record(frame: Sm2CanFrame, *, include_bus_idx: bool = False
     return struct.pack("<II", word0, wire_id) + data + (b"\x00" * pad_len)
 
 
-def decode_can_frame_records(
+def decode_can_frame_records(  # noqa: PLR0913
     buf: bytes,
     *,
     offset: int = 0,
     default_bus_idx: int = 0,
     read_bus_from_header: bool = False,
     timestamp_s: float = 0.0,
+    monotonic_s: float | None = None,
 ) -> list[Sm2CanFrame]:
     """Decode zero or more 16-byte-aligned CAN/CAN-FD records from ``buf[offset:]``."""
     frames: list[Sm2CanFrame] = []
@@ -503,6 +505,7 @@ def decode_can_frame_records(
                 ext_addr_flag=bool(flags & CanFrameFlags.ISO15765_EXT_ADDR),
                 bus_idx=bus_idx,
                 timestamp_s=timestamp_s,
+                monotonic_s=monotonic_s,
             )
         )
         pos += record_len
@@ -534,6 +537,7 @@ def decode_can_shuttle_response(
     *,
     bus_idx: int = 0,
     timestamp_s: float = 0.0,
+    monotonic_s: float | None = None,
 ) -> tuple[FifoStatus, list[Sm2CanFrame]]:
     """Decode the reply payload of ``0x1C`` into ``(fifo_status, rx_frames)``."""
     status = decode_fifo_status(payload, 0)
@@ -543,6 +547,7 @@ def decode_can_shuttle_response(
         default_bus_idx=bus_idx,
         read_bus_from_header=False,
         timestamp_s=timestamp_s,
+        monotonic_s=monotonic_s,
     )
     return status, frames
 
@@ -562,7 +567,12 @@ class AsyncEvents:
     fifo_status: FifoStatus | None = None
 
 
-def parse_async_events(payload: bytes, *, timestamp_s: float = 0.0) -> AsyncEvents:
+def parse_async_events(
+    payload: bytes,
+    *,
+    timestamp_s: float = 0.0,
+    monotonic_s: float | None = None,
+) -> AsyncEvents:
     """Parse TLV records embedded in an ``0xFE`` async event payload."""
     events = AsyncEvents()
     pos = 0
@@ -580,6 +590,7 @@ def parse_async_events(payload: bytes, *, timestamp_s: float = 0.0) -> AsyncEven
                     offset=0,
                     read_bus_from_header=True,
                     timestamp_s=timestamp_s,
+                    monotonic_s=monotonic_s,
                 )
             )
         elif ev_type == AsyncEventType.SUART_RX:

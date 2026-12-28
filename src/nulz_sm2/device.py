@@ -8,6 +8,7 @@ import dataclasses
 import struct
 import threading
 import time
+import weakref
 from typing import TYPE_CHECKING, Literal, Self
 
 from nulz_sm2.channels import Sm2IsoTpChannel, Sm2KLineChannel
@@ -65,6 +66,14 @@ from nulz_sm2.protocol import (
     encode_isotp_exchange_request,
     encode_wire_can_id,
 )
+from nulz_sm2.stream import (
+    DEFAULT_STREAM_IDLE_POLL_S,
+    DEFAULT_STREAM_MAX_CONSECUTIVE_TRANSIENT,
+    DEFAULT_STREAM_MAX_RX_FRAMES,
+    DEFAULT_STREAM_RX_QUEUE_SIZE,
+    CanBatchTimestampPacer,
+    Sm2CanStream,
+)
 from nulz_sm2.transport import Sm2Transport, Sm2UsbTransport
 
 if TYPE_CHECKING:
@@ -93,6 +102,9 @@ class Sm2Device:
         self.config = AdapterConfig()
         self.device_info: DeviceInfo | None = None
         self.last_fifo_status: FifoStatus = FifoStatus()
+        self._can_ts_pacer = CanBatchTimestampPacer(clock=clock, wall_clock=wall_clock)
+        self._empty_shuttle_req_cache: dict[tuple[int, int], bytes] = {}
+        self._active_streams: weakref.WeakSet[Sm2CanStream] = weakref.WeakSet()
         self._closed = False
         if auto_init:
             self.initialize()
@@ -131,6 +143,9 @@ class Sm2Device:
         self.close()
 
     def close(self) -> None:
+        for stream in list(self._active_streams):
+            with contextlib.suppress(Sm2Error):
+                stream.close()
         with self._lock:
             if self._closed:
                 return
@@ -198,6 +213,14 @@ class Sm2Device:
             status = decode_fifo_status(resp_52, 0)
             self.config = target
             self.last_fifo_status = status
+            set_single = getattr(self.transport, "set_can_shuttle_single_read", None)
+            if callable(set_single):
+                single_ok = (
+                    not target.suart.enabled
+                    and not bool(target.global_flags & GlobalFlags.ASYNC_EVENTS)
+                    and target.j1850_raw == b"\x00" * 45
+                )
+                set_single(enabled=single_ok)
             return status
 
     def clear_fifos(
@@ -236,6 +259,8 @@ class Sm2Device:
                 can_buses=tuple(can_clear),
                 suart=bool(mask_val & FifoClearMask.SUART_RX),
             )
+            for cleared_bus in can_clear:
+                self._can_ts_pacer.reset_bus(cleared_bus, preserve_monotonic_floor=True)
             return status
 
     def set_programming_voltage(
@@ -323,6 +348,7 @@ class Sm2Device:
             else:
                 candidate.can2 = bus_cfg
             self.commit_config(candidate, timeout_s=timeout_s)
+            self._can_ts_pacer.reset_bus(resolved_bus, preserve_monotonic_floor=False)
             return resolved_bus
 
     def disable_can(self, bus_idx: int, *, timeout_s: float = 2.0) -> FifoStatus:
@@ -332,7 +358,36 @@ class Sm2Device:
             candidate.can_bus(bus_idx).enabled = False
             candidate.can_bus(bus_idx).filters.clear()
             candidate.can_bus(bus_idx).periodic_messages.clear()
-            return self.commit_config(candidate, timeout_s=timeout_s)
+            status = self.commit_config(candidate, timeout_s=timeout_s)
+            self._can_ts_pacer.reset_bus(bus_idx, preserve_monotonic_floor=False)
+            return status
+
+    def open_can_stream(  # noqa: PLR0913
+        self,
+        bus_idx: int,
+        *,
+        max_rx_frames: int = DEFAULT_STREAM_MAX_RX_FRAMES,
+        rx_queue_size: int = DEFAULT_STREAM_RX_QUEUE_SIZE,
+        idle_poll_interval_s: float = DEFAULT_STREAM_IDLE_POLL_S,
+        shuttle_timeout_s: float = 1.0,
+        max_consecutive_transient: int = DEFAULT_STREAM_MAX_CONSECUTIVE_TRANSIENT,
+        include_status_events: bool = False,
+        clock: Callable[[], float] | None = None,
+    ) -> Sm2CanStream:
+        """Start a dedicated background ``0x1C`` CAN streaming worker for ``bus_idx``."""
+        stream = Sm2CanStream(
+            self,
+            bus_idx,
+            max_rx_frames=max_rx_frames,
+            rx_queue_size=rx_queue_size,
+            idle_poll_interval_s=idle_poll_interval_s,
+            shuttle_timeout_s=shuttle_timeout_s,
+            max_consecutive_transient=max_consecutive_transient,
+            include_status_events=include_status_events,
+            clock=clock,
+        )
+        self._active_streams.add(stream)
+        return stream
 
     def can_shuttle(
         self,
@@ -343,14 +398,32 @@ class Sm2Device:
         timeout_s: float = 1.0,
     ) -> tuple[FifoStatus, list[Sm2CanFrame]]:
         """Execute one ``0x1C`` CAN shuttle exchange and merge any buffered ``0xFE`` RX frames."""
-        req = encode_can_shuttle_request(bus_idx, tx_frames, max_rx_frames=max_rx_frames)
+        if not tx_frames:
+            cache_key = (int(bus_idx), int(max_rx_frames))
+            req = self._empty_shuttle_req_cache.get(cache_key)
+            if req is None:
+                req = encode_can_shuttle_request(bus_idx, (), max_rx_frames=max_rx_frames)
+                self._empty_shuttle_req_cache[cache_key] = req
+        else:
+            req = encode_can_shuttle_request(bus_idx, tx_frames, max_rx_frames=max_rx_frames)
         with self._lock:
             resp = self.transport.transact(Opcode.CAN_SHUTTLE, req, timeout_s=timeout_s)
-            status, rx_frames = decode_can_shuttle_response(
-                resp, bus_idx=bus_idx, timestamp_s=self._wall_clock()
-            )
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
+            status, raw_rx_frames = decode_can_shuttle_response(resp, bus_idx=bus_idx)
             self.last_fifo_status = status
             buffered = self.transport.drain_can_rx(bus_idx)
+            if buffered:
+                self._can_ts_pacer.observe_frames(bus_idx, buffered)
+            bus_cfg = self.config.can_bus(bus_idx)
+            bitrate = bus_cfg.bitrate if bus_cfg.enabled else 500_000
+            rx_frames = self._can_ts_pacer.stamp_batch(
+                bus_idx,
+                raw_rx_frames,
+                bitrate=bitrate,
+                now_mono=now_mono,
+                now_wall=now_wall,
+            )
             return status, buffered + rx_frames
 
     def send_can_frames(
