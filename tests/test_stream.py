@@ -40,7 +40,7 @@ from nulz_sm2.protocol import (
     encode_fifo_status,
     encode_packet,
 )
-from nulz_sm2.stream import CanBatchTimestampPacer, Sm2CanStream
+from nulz_sm2.stream import CanBatchTimestampPacer, Sm2CanStream, high_res_monotonic_clock
 from nulz_sm2.transport import Sm2UsbTransport
 
 
@@ -314,6 +314,30 @@ class TestBatchTimestampPacer:
         )
         assert frozen[0].monotonic_s == pytest.approx(60.005)
         assert frozen[1].monotonic_s == pytest.approx(60.005)
+
+    def test_high_res_monotonic_clock_anchors_perf_counter_when_monotonic_is_coarse(
+        self, monkeypatch
+    ):
+        class _ClockInfo:
+            def __init__(self, resolution: float) -> None:
+                self.resolution = resolution
+
+        perf_samples = iter([10.0, 10.0004, 10.0008])
+        monkeypatch.setattr(
+            time,
+            "get_clock_info",
+            lambda name: _ClockInfo(0.015625 if name == "monotonic" else 1e-7),
+        )
+        monkeypatch.setattr(time, "monotonic", lambda: 500.0)
+        monkeypatch.setattr(time, "perf_counter", lambda: next(perf_samples))
+
+        clock = high_res_monotonic_clock()
+        assert clock() == pytest.approx(500.0004)
+        assert clock() == pytest.approx(500.0008)
+
+        # High-resolution native time.monotonic() is returned untouched.
+        monkeypatch.setattr(time, "get_clock_info", lambda _name: _ClockInfo(1e-6))
+        assert high_res_monotonic_clock() is time.monotonic
 
 
 class TestUsbIoErrorRecoveryAndSingleRead:

@@ -44,6 +44,30 @@ DEFAULT_STREAM_MAX_CONSECUTIVE_TRANSIENT = 10
 _NOMINAL_CAN_FRAME_BITS = 120.0
 _QOS_CLASS_USER_INTERACTIVE = 0x21
 _WIN_THREAD_PRIORITY_ABOVE_NORMAL = 1
+_BUILTIN_MONOTONIC = time.monotonic
+_COARSE_MONOTONIC_THRESHOLD_S = 1e-4
+
+
+def high_res_monotonic_clock() -> Callable[[], float]:
+    """Return a sub-ms monotonic clock aligned to ``time.monotonic()``.
+
+    Python 3.11/3.12 on Windows implements ``time.monotonic()`` via
+    ``GetTickCount64()`` (1..15.6 ms ticks), which can collapse back-to-back
+    ``0x1C`` shuttles onto identical timestamps. When ``time.monotonic()`` has
+    coarse resolution (> 0.1 ms), anchor ``time.perf_counter()`` to
+    ``time.monotonic()`` once so timestamps stay high-resolution and aligned
+    with callers comparing against ``time.monotonic()``.
+    """
+    try:
+        mono_res = float(time.get_clock_info("monotonic").resolution)
+        perf_res = float(time.get_clock_info("perf_counter").resolution)
+    except (OSError, ValueError):
+        return time.monotonic
+    if mono_res > _COARSE_MONOTONIC_THRESHOLD_S and perf_res < mono_res:
+        origin = time.monotonic() - time.perf_counter()
+        perf_counter = time.perf_counter
+        return lambda: origin + perf_counter()
+    return time.monotonic
 
 
 def _elevate_current_thread_priority() -> None:
@@ -82,7 +106,7 @@ class CanBatchTimestampPacer:
         max_spread_s: float = DEFAULT_MAX_BATCH_SPREAD_S,
         first_batch_spread_cap_s: float = DEFAULT_FIRST_BATCH_SPREAD_CAP_S,
     ) -> None:
-        self._clock = clock
+        self._clock = high_res_monotonic_clock() if clock is _BUILTIN_MONOTONIC else clock
         self._wall_clock = wall_clock
         self._anchor_wall_to_monotonic = wall_clock is time.time
         self._wall_origin: float | None = None
@@ -278,7 +302,9 @@ class Sm2CanStream:
         self._shuttle_timeout_s = max(0.1, float(shuttle_timeout_s))
         self._max_consecutive_transient = max(1, int(max_consecutive_transient))
         self._include_status_events = bool(include_status_events)
-        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._clock: Callable[[], float] = (
+            high_res_monotonic_clock() if (clock is None or clock is _BUILTIN_MONOTONIC) else clock
+        )
 
         self._stop = threading.Event()
         self._closed = False
@@ -689,4 +715,5 @@ __all__ = [
     "CanBatchTimestampPacer",
     "Sm2CanStream",
     "Sm2CanStreamStats",
+    "high_res_monotonic_clock",
 ]

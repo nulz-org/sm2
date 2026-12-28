@@ -74,6 +74,7 @@ from nulz_sm2.stream import (
     DEFAULT_STREAM_RX_QUEUE_SIZE,
     CanBatchTimestampPacer,
     Sm2CanStream,
+    high_res_monotonic_clock,
 )
 from nulz_sm2.transport import Sm2Transport, Sm2UsbTransport
 
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 _DEFAULT_FAST_INIT_TIMINGS = FastInitTimings()
+_BUILTIN_MONOTONIC = time.monotonic
 
 
 class Sm2Device:
@@ -96,7 +98,8 @@ class Sm2Device:
         auto_init: bool = True,
     ) -> None:
         self.transport = transport
-        self._clock = clock
+        effective_clock = high_res_monotonic_clock() if clock is _BUILTIN_MONOTONIC else clock
+        self._clock = effective_clock
         self._wall_clock = wall_clock
         self._sleep = sleep
         self._lock = threading.RLock()
@@ -104,7 +107,7 @@ class Sm2Device:
         self.device_info: DeviceInfo | None = None
         self.last_fifo_status: FifoStatus = FifoStatus()
         self._has_fifo_status = False
-        self._can_ts_pacer = CanBatchTimestampPacer(clock=clock, wall_clock=wall_clock)
+        self._can_ts_pacer = CanBatchTimestampPacer(clock=effective_clock, wall_clock=wall_clock)
         self._empty_shuttle_req_cache: dict[tuple[int, int], bytes] = {}
         self._active_streams: weakref.WeakSet[Sm2CanStream] = weakref.WeakSet()
         self._closed = False
