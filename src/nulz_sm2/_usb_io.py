@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+import contextlib
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
 import usb.core
 import usb.util
@@ -14,10 +15,23 @@ from nulz_sm2.errors import (
     Sm2TimeoutError,
     Sm2UsbIoError,
 )
-from nulz_sm2.protocol import DEFAULT_USB_CHUNK_SIZE, HEADER_SIZE, AsyncEvents, Opcode, Sm2CanFrame
+from nulz_sm2.protocol import (
+    DEFAULT_USB_CHUNK_SIZE,
+    HEADER_SIZE,
+    SM2_USB_PID,
+    SM2_USB_VID,
+    AsyncEvents,
+    Opcode,
+    Sm2CanFrame,
+    decode_device_info,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections import deque
+    from collections.abc import Callable, Iterable, Iterator, Sequence
+
+_T = TypeVar("_T")
+_TransportT = TypeVar("_TransportT", bound="Sm2Transport")
 
 
 @runtime_checkable
@@ -185,6 +199,29 @@ def discover_bulk_endpoints(usb_dev: PyUsbDevice) -> tuple[int, int, int, int]:
     )
 
 
+def claim_usb_device(dev: PyUsbDevice) -> tuple[int, int, int, int]:
+    """Configure, detach kernel driver if active, and claim the SM2 bulk USB interface."""
+    try:
+        try:
+            dev.get_active_configuration()
+        except (usb.core.USBError, ValueError):
+            dev.set_configuration()
+        intf_num, ep_out, ep_in, chunk_size = discover_bulk_endpoints(dev)
+        with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+            if dev.is_kernel_driver_active(intf_num):
+                dev.detach_kernel_driver(intf_num)
+        usb.util.claim_interface(dev, intf_num)
+    except Sm2Error:
+        with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+            usb.util.dispose_resources(dev)
+        raise
+    except (usb.core.USBError, OSError, ValueError, NotImplementedError) as exc:
+        with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+            usb.util.dispose_resources(dev)
+        raise Sm2DisconnectedError(f"failed to claim SM2 Pro USB interface: {exc}") from exc
+    return intf_num, ep_out, ep_in, chunk_size
+
+
 def read_usb_serial(dev: PyUsbDevice) -> str | None:
     if not getattr(dev, "iSerialNumber", 0):
         return None
@@ -220,3 +257,84 @@ def select_usb_device(
         "requested SM2 Pro USB device not found "
         f"(index={index}, serial={serial}, bus={bus}, address={address})"
     )
+
+
+def drain_deque(queue: deque[_T], max_items: int | None = None) -> list[_T]:
+    """Pop up to ``max_items`` entries (or all entries) from the left of ``queue``."""
+    out: list[_T] = []
+    while queue and (max_items is None or len(out) < max_items):
+        out.append(queue.popleft())
+    return out
+
+
+def release_usb_device(dev: object, interface_number: int | None) -> None:
+    """Release an owned PyUSB interface and dispose device resources safely."""
+    with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+        if interface_number is not None:
+            with contextlib.suppress(usb.core.USBError, OSError, NotImplementedError):
+                usb.util.release_interface(dev, interface_number)
+        usb.util.dispose_resources(dev)
+
+
+def open_windows_smndis_device(
+    dev: PyUsbDevice,
+    exc: Sm2DisconnectedError,
+    *,
+    platform: str,
+    find_devices: Callable[[], list[PyUsbDevice]],
+    open_smndis: Callable[[], _T],
+) -> _T:
+    """Validate and open the Windows SmNdis bulk fallback when libusb cannot claim ``dev``."""
+    cause = exc.__cause__
+    unsupported = isinstance(cause, NotImplementedError) or (
+        getattr(cause, "backend_error_code", None) == -12
+    )
+    if platform != "win32" or not unsupported:
+        raise exc
+    if (getattr(dev, "idVendor", None), getattr(dev, "idProduct", None)) != (
+        SM2_USB_VID,
+        SM2_USB_PID,
+    ):
+        raise exc
+    devices = find_devices()
+    if len(devices) != 1:
+        raise Sm2DisconnectedError(
+            "SmNdis fallback requires exactly one connected SM2 adapter"
+        ) from exc
+    if (
+        dev.bus is None
+        or dev.address is None
+        or (devices[0].bus, devices[0].address) != (dev.bus, dev.address)
+    ):
+        raise Sm2DisconnectedError("SM2 device changed during Windows fallback") from exc
+    return open_smndis()
+
+
+def open_by_device_info_serial(
+    devices: Sequence[PyUsbDevice],
+    serial: str,
+    *,
+    open_claimed: Callable[[PyUsbDevice], _TransportT],
+) -> _TransportT:
+    """Probe SM2 devices lacking USB ``iSerialNumber`` via read-only ``0x83`` info."""
+    for dev in devices:
+        if getattr(dev, "iSerialNumber", 0):
+            continue
+        try:
+            transport = open_claimed(dev)
+        except Sm2Error:
+            continue
+        try:
+            info = decode_device_info(
+                transport.transact(Opcode.GET_DEVICE_INFO, b"", timeout_s=1.0)
+            )
+        except Sm2Error:
+            transport.close()
+            continue
+        except BaseException:
+            transport.close()
+            raise
+        if str(info.serial_number) == serial:
+            return transport
+        transport.close()
+    raise Sm2DisconnectedError(f"requested SM2 Pro USB device not found (serial={serial})")

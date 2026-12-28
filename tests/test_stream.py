@@ -898,3 +898,197 @@ class TestSm2CanStream:
             assert len(fw.sent_can_frames) == 1
             assert fw.sent_can_frames[0][1].data == b"\x03\x04"
         dev.close()
+
+    def test_open_shares_single_clock_across_transport_device_pacer_and_stream(self, monkeypatch):
+        class _ClockInfo:
+            def __init__(self, resolution: float) -> None:
+                self.resolution = resolution
+
+        fw = _StreamingMockFirmware()
+        monkeypatch.setattr(
+            time,
+            "get_clock_info",
+            lambda name: _ClockInfo(0.015625 if name == "monotonic" else 1e-7),
+        )
+        monkeypatch.setattr("nulz_sm2.transport.find_sm2_usb_devices", lambda **_kw: [fw])
+        monkeypatch.setattr("nulz_sm2.transport._claim_usb_device", lambda _d: (0, 0x02, 0x81, 64))
+        monkeypatch.setattr("usb.util.release_interface", lambda _d, _i: None)
+        monkeypatch.setattr("usb.util.dispose_resources", lambda _d: None)
+
+        dev = Sm2Device.open()
+        try:
+            bus_idx = dev.configure_can(bitrate=500_000, pins=(6, 14))
+            with dev.open_can_stream(bus_idx, idle_poll_interval_s=0.001) as stream:
+                assert isinstance(dev.transport, Sm2UsbTransport)
+                assert dev.monotonic_clock is dev.transport._clock
+                assert dev.monotonic_clock is dev._can_ts_pacer._clock
+                assert dev.monotonic_clock is stream._clock
+        finally:
+            dev.close()
+
+        # Custom clock passed to Sm2Device is also inherited by open_can_stream().
+        custom_t = [42.0]
+        custom_clock = lambda: custom_t[0]  # noqa: E731
+        tr2 = Sm2UsbTransport(fw, clock=custom_clock, sleep=lambda _s: None)
+        dev2 = Sm2Device(tr2, clock=custom_clock, sleep=lambda _s: None)
+        bus2 = dev2.configure_can(bitrate=500_000, pins=(6, 14))
+        with dev2.open_can_stream(bus2, idle_poll_interval_s=0.001) as stream2:
+            assert stream2._clock is custom_clock
+        dev2.close()
+
+    def test_pipe_recovery_budget_and_stream_send_waits_for_recovery_outcome(self):
+        fw = _StreamingMockFirmware()
+        now = [100.0]
+
+        def _adv_sleep(dt: float) -> None:
+            now[0] += dt
+
+        tr = Sm2UsbTransport(
+            fw,
+            pipe_recovery_budget_s=0.12,
+            clock=lambda: now[0],
+            sleep=_adv_sleep,
+        )
+        fw.fail_echo_forever = True
+        start = now[0]
+        assert tr.recover_pipe(retries=10, retry_delay_s=0.05) is False
+        # Stopped at the recovery budget instead of running all 10 retries.
+        assert now[0] - start <= 0.15
+        assert fw.echo_calls <= 3
+
+        # Stream send() waits past slow pipe recovery and surfaces Sm2DisconnectedError,
+        # not a premature Sm2TimeoutError.
+        fw2 = _StreamingMockFirmware()
+        tr2 = Sm2UsbTransport(fw2, pipe_recovery_budget_s=0.3)
+        dev2 = Sm2Device(tr2)
+        bus2 = dev2.configure_can(bitrate=500_000, pins=(6, 14))
+
+        orig_recover = tr2._recover_pipe_locked
+
+        def _slow_failed_recover(**kwargs: Any) -> bool:
+            time.sleep(0.25)
+            return orig_recover(**kwargs)
+
+        tr2._recover_pipe_locked = _slow_failed_recover  # type: ignore[method-assign]
+        with dev2.open_can_stream(
+            bus2,
+            idle_poll_interval_s=0.001,
+            shuttle_timeout_s=0.15,
+        ) as stream:
+            fw2.fail_echo_forever = True
+            fw2.write_errors.append(
+                _MockUsbError("Input/Output Error", errno=5, backend_error_code=-1)
+            )
+            with pytest.raises(Sm2DisconnectedError, match="USB pipe recovery failed"):
+                stream.send(Sm2CanFrame(0x7E0, b"\x02\x3e\x00"), timeout_s=0.05)
+        dev2.close()
+
+    def test_transact_retry_resyncs_on_timeout(self):
+        # Idempotent 0x1C retry hitting Sm2TimeoutError must resync the pipe.
+        fw = _StreamingMockFirmware(single_packet_replies=False)
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        dev.configure_can(bitrate=500_000, pins=(6, 14))
+        tr.set_can_shuttle_single_read(enabled=False)
+
+        orig_write = fw.write
+        inject_retry_timeout = [True]
+
+        def _write_with_retry_timeout(
+            endpoint: int, data: bytes, timeout: int | None = None
+        ) -> int:
+            written = orig_write(endpoint, data, timeout=timeout)
+            op, _length = decode_packet_header(data[:HEADER_SIZE])
+            if op == Opcode.CAN_SHUTTLE and inject_retry_timeout[0]:
+                inject_retry_timeout[0] = False
+                fw.read_errors.append(TimeoutError("mock USB bulk IN timed out on retry"))
+                fw.pending_reads.appendleft(b"\xbb" * 2048)
+            return written
+
+        fw.write = _write_with_retry_timeout  # type: ignore[method-assign]
+        fw.write_errors.append(_MockUsbError("Input/Output Error", errno=5, backend_error_code=-1))
+        with pytest.raises(Sm2TimeoutError):
+            dev.can_shuttle(0)
+        assert tr.recovered_io_errors == 1
+        assert fw.echo_calls >= 2
+
+        fw.push_rx_frame(0, Sm2CanFrame(0x401, b"\x11\x22"))
+        _st, rx = dev.can_shuttle(0)
+        assert [(f.arbitration_id, f.data) for f in rx] == [(0x401, b"\x11\x22")]
+
+        # If recovery fails after timeout on retry, escalate to Sm2DisconnectedError.
+        def _write_with_fatal_retry_timeout(
+            endpoint: int, data: bytes, timeout: int | None = None
+        ) -> int:
+            written = orig_write(endpoint, data, timeout=timeout)
+            op, _length = decode_packet_header(data[:HEADER_SIZE])
+            if op == Opcode.CAN_SHUTTLE:
+                fw.fail_echo_forever = True
+                fw.read_errors.append(TimeoutError("mock USB bulk IN timed out on retry"))
+            return written
+
+        fw.write = _write_with_fatal_retry_timeout  # type: ignore[method-assign]
+        fw.write_errors.append(_MockUsbError("Input/Output Error", errno=5, backend_error_code=-1))
+        with pytest.raises(Sm2DisconnectedError, match="USB pipe recovery failed"):
+            dev.can_shuttle(0)
+        dev.close()
+
+    def test_transact_retry_recovers_second_io_error(self):
+        # Idempotent 0x1C retry hitting a second Sm2UsbIoError recovers the pipe and
+        # raises Sm2UsbIoError(recovered=True) so Sm2CanStream stays alive.
+        fw = _StreamingMockFirmware()
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        bus = dev.configure_can(bitrate=500_000, pins=(6, 14))
+
+        orig_write = fw.write
+        fail_can_writes = [2]
+
+        def _write_fail_can_only(endpoint: int, data: bytes, timeout: int | None = None) -> int:
+            op, _length = decode_packet_header(data[:HEADER_SIZE])
+            if op == Opcode.CAN_SHUTTLE and fail_can_writes[0] > 0:
+                fail_can_writes[0] -= 1
+                raise _MockUsbError("Input/Output Error", errno=5, backend_error_code=-1)
+            return orig_write(endpoint, data, timeout=timeout)
+
+        fw.write = _write_fail_can_only  # type: ignore[method-assign]
+        with pytest.raises(Sm2UsbIoError, match="retry failed; USB pipe recovered") as err:
+            dev.can_shuttle(bus)
+        assert err.value.recovered is True
+        assert tr.recovered_io_errors == 2
+
+        with dev.open_can_stream(
+            bus,
+            idle_poll_interval_s=0.001,
+            max_consecutive_transient=3,
+        ) as stream:
+            fail_can_writes[0] = 2
+            fw.push_rx_frame(bus, Sm2CanFrame(0x402, b"\x33\x44"))
+            frame = stream.recv(timeout_s=1.0)
+            assert frame is not None
+            assert frame.arbitration_id == 0x402
+            assert stream.is_running
+        dev.close()
+
+    def test_configure_can_and_open_isotp_reject_active_can_stream(self):
+        fw = _StreamingMockFirmware()
+        tr = Sm2UsbTransport(fw, sleep=lambda _s: None)
+        dev = Sm2Device(tr, sleep=lambda _s: None)
+        bus0 = dev.configure_can(bitrate=500_000, pins=(6, 14))
+
+        stream = dev.open_can_stream(bus0, idle_poll_interval_s=0.001)
+        try:
+            with pytest.raises(Sm2InvalidParameterError, match="active Sm2CanStream"):
+                dev.configure_can(bitrate=500_000, pins=(6, 14))
+            with pytest.raises(Sm2InvalidParameterError, match="active Sm2CanStream"):
+                dev.open_isotp(pins=(6, 14), tx_id=0x7E0, rx_id=0x7E8)
+            # Reconfiguring a different CAN bus remains allowed.
+            assert dev.configure_can(bitrate=250_000, pins=(3, 11)) == 1
+        finally:
+            stream.close()
+
+        # Once the stream is closed, reconfigure and open_isotp succeed.
+        assert dev.configure_can(bitrate=500_000, pins=(6, 14)) == 0
+        ch = dev.open_isotp(pins=(6, 14), tx_id=0x7E0, rx_id=0x7E8)
+        assert ch.bus_idx == 0
+        dev.close()

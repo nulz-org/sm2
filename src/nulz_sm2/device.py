@@ -114,6 +114,11 @@ class Sm2Device:
         if auto_init:
             self.initialize()
 
+    @property
+    def monotonic_clock(self) -> Callable[[], float]:
+        """Monotonic clock shared by this device, its USB transport, and CAN streams."""
+        return self._clock
+
     @classmethod
     def open(  # noqa: PLR0913
         cls,
@@ -125,8 +130,14 @@ class Sm2Device:
         vid: int = SM2_USB_VID,
         pid: int = SM2_USB_PID,
         auto_init: bool = True,
+        clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
     ) -> Sm2Device:
         """Open an SM2 / SM2 Pro adapter over native ``libusb``."""
+        effective_clock = (
+            high_res_monotonic_clock() if (clock is None or clock is _BUILTIN_MONOTONIC) else clock
+        )
+        effective_wall = time.time if wall_clock is None else wall_clock
         transport = Sm2UsbTransport.open(
             index=index,
             serial=serial,
@@ -134,9 +145,16 @@ class Sm2Device:
             address=address,
             vid=vid,
             pid=pid,
+            clock=effective_clock,
+            wall_clock=effective_wall,
         )
         try:
-            return cls(transport, auto_init=auto_init)
+            return cls(
+                transport,
+                clock=effective_clock,
+                wall_clock=effective_wall,
+                auto_init=auto_init,
+            )
         except BaseException:
             transport.close()
             raise
@@ -306,6 +324,11 @@ class Sm2Device:
                 candidate.global_flags &= ~int(GlobalFlags.CAN_6_14_TERMINATION)
             return self.commit_config(candidate, timeout_s=timeout_s)
 
+    def _ensure_no_active_stream_locked(self, bus_idx: int, detail: str) -> None:
+        for existing in list(self._active_streams):
+            if existing.bus_idx == bus_idx and existing.is_running:
+                raise Sm2InvalidParameterError(detail)
+
     def configure_can(  # noqa: PLR0913
         self,
         *,
@@ -345,6 +368,10 @@ class Sm2Device:
             filters=effective_filters,
         )
         with self._lock:
+            self._ensure_no_active_stream_locked(
+                resolved_bus,
+                f"CAN bus {resolved_bus} has an active Sm2CanStream; close it before reconfiguring",
+            )
             candidate = copy.deepcopy(self.config)
             if termination_120_ohm is not None:
                 if termination_120_ohm:
@@ -400,11 +427,10 @@ class Sm2Device:
                 raise Sm2InvalidParameterError(
                     f"CAN bus {bus_idx} is not enabled; call configure_can() first"
                 )
-            for existing in list(self._active_streams):
-                if existing.bus_idx == bus_idx and existing.is_running:
-                    raise Sm2InvalidParameterError(
-                        f"CAN bus {bus_idx} already has an active Sm2CanStream"
-                    )
+            self._ensure_no_active_stream_locked(
+                bus_idx,
+                f"CAN bus {bus_idx} already has an active Sm2CanStream",
+            )
             stream = Sm2CanStream(
                 self,
                 bus_idx,
@@ -414,7 +440,7 @@ class Sm2Device:
                 shuttle_timeout_s=shuttle_timeout_s,
                 max_consecutive_transient=max_consecutive_transient,
                 include_status_events=include_status_events,
-                clock=clock,
+                clock=self._clock if clock is None else clock,
             )
             self._active_streams.add(stream)
             return stream
@@ -546,6 +572,16 @@ class Sm2Device:
             raise Sm2InvalidParameterError(
                 f"invalid ISO-TP mode {mode!r}; expected 'j2534_hw_fc' or 'sync_0b'"
             )
+        id_mask = 0x1FFFFFFF if is_extended_id else 0x7FF
+        extra_filters = [
+            CanFilter(
+                filter_type=CanFilterType.PASS,
+                mask_id=id_mask,
+                pattern_id=int(extra_id),
+                is_extended_id=is_extended_id,
+            )
+            for extra_id in extra_pass_ids
+        ]
         if mode == "sync_0b":
             if n_bs_ms < 1 or n_cr_ms < 1:
                 raise Sm2InvalidParameterError(
@@ -558,23 +594,15 @@ class Sm2Device:
                     f"sync_0b ISO-TP mode (opcode 0x0B) only supports CAN0 (bus_idx=0), "
                     f"got bus_idx={sync_bus} for pins={pins}"
                 )
-            sync_filters: list[CanFilter] = [
+            sync_filters = [
                 CanFilter(
                     filter_type=CanFilterType.PASS,
-                    mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
+                    mask_id=id_mask,
                     pattern_id=rx_id,
                     is_extended_id=is_extended_id,
-                )
+                ),
+                *extra_filters,
             ]
-            sync_filters.extend(
-                CanFilter(
-                    filter_type=CanFilterType.PASS,
-                    mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
-                    pattern_id=int(extra_id),
-                    is_extended_id=is_extended_id,
-                )
-                for extra_id in extra_pass_ids
-            )
             resolved_bus = self.configure_can(
                 bitrate=bitrate,
                 pins=pins,
@@ -585,53 +613,31 @@ class Sm2Device:
                 rx_timeout_param=min(MAX_TIMING_MS, max(50, int(n_cr_ms))),
                 filters=sync_filters,
             )
-            return Sm2IsoTpChannel(
-                self,
-                bus_idx=resolved_bus,
-                tx_id=tx_id,
-                rx_id=rx_id,
-                is_extended_id=is_extended_id,
-                pad_frame=pad_frame,
-                pad_byte=pad_byte,
-                ext_addr=ext_addr,
-                mode="sync_0b",
-                n_cr_timeout_s=max(0.05, float(n_cr_ms) / 1000.0),
-                clock=self._clock,
-                sleep=self._sleep,
+        else:
+            filters = [
+                CanFilter.flow_control(
+                    rx_id=rx_id,
+                    tx_id=tx_id,
+                    is_extended_id=is_extended_id,
+                    pad_frame=pad_frame,
+                    pad_byte=pad_byte,
+                    rx_bs=rx_bs,
+                    rx_stmin=rx_stmin,
+                    ext_addr=ext_addr,
+                    n_bs_ms=n_bs_ms,
+                    n_cr_ms=n_cr_ms,
+                    wft_max=wft_max,
+                ),
+                *extra_filters,
+            ]
+            resolved_bus = self.configure_can(
+                bitrate=bitrate,
+                pins=pins,
+                bus_idx=bus_idx,
+                termination_120_ohm=termination_120_ohm,
+                mode=2,
+                filters=filters,
             )
-
-        filters: list[CanFilter] = [
-            CanFilter.flow_control(
-                rx_id=rx_id,
-                tx_id=tx_id,
-                is_extended_id=is_extended_id,
-                pad_frame=pad_frame,
-                pad_byte=pad_byte,
-                rx_bs=rx_bs,
-                rx_stmin=rx_stmin,
-                ext_addr=ext_addr,
-                n_bs_ms=n_bs_ms,
-                n_cr_ms=n_cr_ms,
-                wft_max=wft_max,
-            )
-        ]
-        filters.extend(
-            CanFilter(
-                filter_type=CanFilterType.PASS,
-                mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
-                pattern_id=int(extra_id),
-                is_extended_id=is_extended_id,
-            )
-            for extra_id in extra_pass_ids
-        )
-        resolved_bus = self.configure_can(
-            bitrate=bitrate,
-            pins=pins,
-            bus_idx=bus_idx,
-            termination_120_ohm=termination_120_ohm,
-            mode=2,
-            filters=filters,
-        )
         return Sm2IsoTpChannel(
             self,
             bus_idx=resolved_bus,
@@ -641,7 +647,7 @@ class Sm2Device:
             pad_frame=pad_frame,
             pad_byte=pad_byte,
             ext_addr=ext_addr,
-            mode="j2534_hw_fc",
+            mode=mode,
             n_cr_timeout_s=max(0.05, float(n_cr_ms) / 1000.0),
             clock=self._clock,
             sleep=self._sleep,

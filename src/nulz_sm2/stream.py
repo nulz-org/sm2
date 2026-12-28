@@ -27,6 +27,7 @@ from nulz_sm2.protocol import (
     Sm2CanFrame,
     can_frame_block_count,
 )
+from nulz_sm2.transport import DEFAULT_PIPE_RECOVERY_BUDGET_S
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -300,6 +301,16 @@ class Sm2CanStream:
         self._rx_queue_size = int(rx_queue_size)
         self._idle_poll_interval_s = max(0.0, float(idle_poll_interval_s))
         self._shuttle_timeout_s = max(0.1, float(shuttle_timeout_s))
+        self._recovery_budget_s = max(
+            0.0,
+            float(
+                getattr(
+                    device.transport,
+                    "pipe_recovery_budget_s",
+                    DEFAULT_PIPE_RECOVERY_BUDGET_S,
+                )
+            ),
+        )
         self._max_consecutive_transient = max(1, int(max_consecutive_transient))
         self._include_status_events = bool(include_status_events)
         self._clock: Callable[[], float] = (
@@ -394,7 +405,8 @@ class Sm2CanStream:
             self._rx_cond.notify_all()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            join_timeout = max(2.0, 2.0 * self._shuttle_timeout_s + self._recovery_budget_s + 0.2)
+            thread.join(timeout=join_timeout)
 
     @contextlib.contextmanager
     def _device_lock(self) -> Generator[None]:
@@ -462,10 +474,22 @@ class Sm2CanStream:
             self._tx_pending.append(sub)
             self._tx_cond.notify()
 
-        finished = sub.done.wait(timeout=wait_s + self._shuttle_timeout_s)
+        wait_budget_s = (
+            max(wait_s + self._shuttle_timeout_s, 2.0 * self._shuttle_timeout_s)
+            + self._recovery_budget_s
+            + 0.2
+        )
+        finished = sub.done.wait(timeout=wait_budget_s)
         if not finished:
-            with self._tx_cond, contextlib.suppress(ValueError):
-                self._tx_pending.remove(sub)
+            with self._tx_cond:
+                if sub.done.is_set():
+                    if sub.error is not None:
+                        raise sub.error
+                    return
+                with contextlib.suppress(ValueError):
+                    self._tx_pending.remove(sub)
+                if self._terminal_error is not None:
+                    raise self._terminal_error
             raise Sm2TimeoutError(f"SM2 CAN{self.bus_idx} stream TX timed out after {wait_s:.2f}s")
         if sub.error is not None:
             raise sub.error
