@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Monotonic sub-batch host timestamp pacing (`CanBatchTimestampPacer`) with shared high-resolution monotonic clock epochs (`Sm2Device.monotonic_clock`) anchored for coarse Windows timers, eliminating batch-quantized timestamps and backward timestamp jumps across bus reconfigurations.
 - Structured USB I/O error classification (`Sm2UsbIoError` with `recovered` state) and bounded pipe recovery (`clear_halt`, full stale Bulk IN drain up to max packet size, and `0x86` echo resynchronization) with configurable `pipe_recovery_budget_s`.
 - Optional `clock` and `wall_clock` parameters on `Sm2Device.open()` and `Sm2UsbTransport.open()` so `0x1C` frames, `0xFE` async events, and `Sm2CanStream` share one monotonic epoch.
-- `AGENTS.md` with engineering verification gates, SemVer rules, and changelog maintenance policy.
 
 ### Changed
 - `0x1C` (`CAN_SHUTTLE_J2534`) Bulk IN reads now use a single transfer with reusable buffers to eliminate 30..366 ms polling gaps and adapter RX FIFO overflows under high CAN bus load.
