@@ -8,6 +8,7 @@ import dataclasses
 import struct
 import threading
 import time
+import weakref
 from typing import TYPE_CHECKING, Literal, Self
 
 from nulz_sm2.channels import Sm2IsoTpChannel, Sm2KLineChannel
@@ -27,6 +28,7 @@ from nulz_sm2.config import (
     resolve_can_pin_mux,
 )
 from nulz_sm2.errors import (
+    Sm2DisconnectedError,
     Sm2Error,
     Sm2InvalidParameterError,
     Sm2StatusError,
@@ -65,12 +67,22 @@ from nulz_sm2.protocol import (
     encode_isotp_exchange_request,
     encode_wire_can_id,
 )
+from nulz_sm2.stream import (
+    DEFAULT_STREAM_IDLE_POLL_S,
+    DEFAULT_STREAM_MAX_CONSECUTIVE_TRANSIENT,
+    DEFAULT_STREAM_MAX_RX_FRAMES,
+    DEFAULT_STREAM_RX_QUEUE_SIZE,
+    CanBatchTimestampPacer,
+    Sm2CanStream,
+    high_res_monotonic_clock,
+)
 from nulz_sm2.transport import Sm2Transport, Sm2UsbTransport
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 _DEFAULT_FAST_INIT_TIMINGS = FastInitTimings()
+_BUILTIN_MONOTONIC = time.monotonic
 
 
 class Sm2Device:
@@ -86,16 +98,26 @@ class Sm2Device:
         auto_init: bool = True,
     ) -> None:
         self.transport = transport
-        self._clock = clock
+        effective_clock = high_res_monotonic_clock() if clock is _BUILTIN_MONOTONIC else clock
+        self._clock = effective_clock
         self._wall_clock = wall_clock
         self._sleep = sleep
         self._lock = threading.RLock()
         self.config = AdapterConfig()
         self.device_info: DeviceInfo | None = None
         self.last_fifo_status: FifoStatus = FifoStatus()
+        self._has_fifo_status = False
+        self._can_ts_pacer = CanBatchTimestampPacer(clock=effective_clock, wall_clock=wall_clock)
+        self._empty_shuttle_req_cache: dict[tuple[int, int], bytes] = {}
+        self._active_streams: weakref.WeakSet[Sm2CanStream] = weakref.WeakSet()
         self._closed = False
         if auto_init:
             self.initialize()
+
+    @property
+    def monotonic_clock(self) -> Callable[[], float]:
+        """Monotonic clock shared by this device, its USB transport, and CAN streams."""
+        return self._clock
 
     @classmethod
     def open(  # noqa: PLR0913
@@ -108,8 +130,14 @@ class Sm2Device:
         vid: int = SM2_USB_VID,
         pid: int = SM2_USB_PID,
         auto_init: bool = True,
+        clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
     ) -> Sm2Device:
         """Open an SM2 / SM2 Pro adapter over native ``libusb``."""
+        effective_clock = (
+            high_res_monotonic_clock() if (clock is None or clock is _BUILTIN_MONOTONIC) else clock
+        )
+        effective_wall = time.time if wall_clock is None else wall_clock
         transport = Sm2UsbTransport.open(
             index=index,
             serial=serial,
@@ -117,9 +145,16 @@ class Sm2Device:
             address=address,
             vid=vid,
             pid=pid,
+            clock=effective_clock,
+            wall_clock=effective_wall,
         )
         try:
-            return cls(transport, auto_init=auto_init)
+            return cls(
+                transport,
+                clock=effective_clock,
+                wall_clock=effective_wall,
+                auto_init=auto_init,
+            )
         except BaseException:
             transport.close()
             raise
@@ -131,6 +166,11 @@ class Sm2Device:
         self.close()
 
     def close(self) -> None:
+        with self._lock:
+            streams_to_close = list(self._active_streams)
+        for stream in streams_to_close:
+            with contextlib.suppress(Sm2Error):
+                stream.close()
         with self._lock:
             if self._closed:
                 return
@@ -198,6 +238,15 @@ class Sm2Device:
             status = decode_fifo_status(resp_52, 0)
             self.config = target
             self.last_fifo_status = status
+            self._has_fifo_status = True
+            set_single = getattr(self.transport, "set_can_shuttle_single_read", None)
+            if callable(set_single):
+                single_ok = (
+                    not target.suart.enabled
+                    and not bool(target.global_flags & GlobalFlags.ASYNC_EVENTS)
+                    and target.j1850_raw == b"\x00" * 45
+                )
+                set_single(enabled=single_ok)
             return status
 
     def clear_fifos(
@@ -215,6 +264,7 @@ class Sm2Device:
             # (can0_tx_free, can0_rx_queued) reply for 0x53 rather than a full 20-byte block.
             if len(resp) >= FIFO_STATUS_SIZE:
                 status = decode_fifo_status(resp, 0)
+                self._has_fifo_status = True
             elif len(resp) >= 4:
                 can0_tx_free, can0_rx_queued = struct.unpack_from("<HH", resp, 0)
                 status = dataclasses.replace(
@@ -222,6 +272,7 @@ class Sm2Device:
                     can0_tx_free=int(can0_tx_free),
                     can0_rx_queued=int(can0_rx_queued),
                 )
+                self._has_fifo_status = True
             else:
                 status = self.last_fifo_status
             self.last_fifo_status = status
@@ -236,6 +287,8 @@ class Sm2Device:
                 can_buses=tuple(can_clear),
                 suart=bool(mask_val & FifoClearMask.SUART_RX),
             )
+            for cleared_bus in can_clear:
+                self._can_ts_pacer.reset_bus(cleared_bus, preserve_monotonic_floor=True)
             return status
 
     def set_programming_voltage(
@@ -270,6 +323,11 @@ class Sm2Device:
             else:
                 candidate.global_flags &= ~int(GlobalFlags.CAN_6_14_TERMINATION)
             return self.commit_config(candidate, timeout_s=timeout_s)
+
+    def _ensure_no_active_stream_locked(self, bus_idx: int, detail: str) -> None:
+        for existing in list(self._active_streams):
+            if existing.bus_idx == bus_idx and existing.is_running:
+                raise Sm2InvalidParameterError(detail)
 
     def configure_can(  # noqa: PLR0913
         self,
@@ -310,6 +368,10 @@ class Sm2Device:
             filters=effective_filters,
         )
         with self._lock:
+            self._ensure_no_active_stream_locked(
+                resolved_bus,
+                f"CAN bus {resolved_bus} has an active Sm2CanStream; close it before reconfiguring",
+            )
             candidate = copy.deepcopy(self.config)
             if termination_120_ohm is not None:
                 if termination_120_ohm:
@@ -323,16 +385,65 @@ class Sm2Device:
             else:
                 candidate.can2 = bus_cfg
             self.commit_config(candidate, timeout_s=timeout_s)
+            self._can_ts_pacer.reset_bus(resolved_bus, preserve_monotonic_floor=True)
             return resolved_bus
 
     def disable_can(self, bus_idx: int, *, timeout_s: float = 2.0) -> FifoStatus:
         """Disable CAN controller ``bus_idx``."""
         with self._lock:
+            _ = self.config.can_bus(bus_idx)
+            streams_to_close = [s for s in self._active_streams if s.bus_idx == bus_idx]
+        for stream in streams_to_close:
+            with contextlib.suppress(Sm2Error):
+                stream.close()
+        with self._lock:
             candidate = copy.deepcopy(self.config)
             candidate.can_bus(bus_idx).enabled = False
             candidate.can_bus(bus_idx).filters.clear()
             candidate.can_bus(bus_idx).periodic_messages.clear()
-            return self.commit_config(candidate, timeout_s=timeout_s)
+            status = self.commit_config(candidate, timeout_s=timeout_s)
+            self._can_ts_pacer.reset_bus(bus_idx, preserve_monotonic_floor=True)
+            return status
+
+    def open_can_stream(  # noqa: PLR0913
+        self,
+        bus_idx: int,
+        *,
+        max_rx_frames: int = DEFAULT_STREAM_MAX_RX_FRAMES,
+        rx_queue_size: int = DEFAULT_STREAM_RX_QUEUE_SIZE,
+        idle_poll_interval_s: float = DEFAULT_STREAM_IDLE_POLL_S,
+        shuttle_timeout_s: float = 1.0,
+        max_consecutive_transient: int = DEFAULT_STREAM_MAX_CONSECUTIVE_TRANSIENT,
+        include_status_events: bool = False,
+        clock: Callable[[], float] | None = None,
+    ) -> Sm2CanStream:
+        """Start a dedicated background ``0x1C`` CAN streaming worker for ``bus_idx``."""
+        if bus_idx not in (0, 1, 2):
+            raise Sm2InvalidParameterError(f"invalid CAN bus index {bus_idx}; expected 0, 1, or 2")
+        with self._lock:
+            if self._closed:
+                raise Sm2DisconnectedError("SM2 device is closed")
+            if not self.config.can_bus(bus_idx).enabled:
+                raise Sm2InvalidParameterError(
+                    f"CAN bus {bus_idx} is not enabled; call configure_can() first"
+                )
+            self._ensure_no_active_stream_locked(
+                bus_idx,
+                f"CAN bus {bus_idx} already has an active Sm2CanStream",
+            )
+            stream = Sm2CanStream(
+                self,
+                bus_idx,
+                max_rx_frames=max_rx_frames,
+                rx_queue_size=rx_queue_size,
+                idle_poll_interval_s=idle_poll_interval_s,
+                shuttle_timeout_s=shuttle_timeout_s,
+                max_consecutive_transient=max_consecutive_transient,
+                include_status_events=include_status_events,
+                clock=self._clock if clock is None else clock,
+            )
+            self._active_streams.add(stream)
+            return stream
 
     def can_shuttle(
         self,
@@ -343,14 +454,33 @@ class Sm2Device:
         timeout_s: float = 1.0,
     ) -> tuple[FifoStatus, list[Sm2CanFrame]]:
         """Execute one ``0x1C`` CAN shuttle exchange and merge any buffered ``0xFE`` RX frames."""
-        req = encode_can_shuttle_request(bus_idx, tx_frames, max_rx_frames=max_rx_frames)
+        if not tx_frames:
+            cache_key = (int(bus_idx), int(max_rx_frames))
+            req = self._empty_shuttle_req_cache.get(cache_key)
+            if req is None:
+                req = encode_can_shuttle_request(bus_idx, (), max_rx_frames=max_rx_frames)
+                self._empty_shuttle_req_cache[cache_key] = req
+        else:
+            req = encode_can_shuttle_request(bus_idx, tx_frames, max_rx_frames=max_rx_frames)
         with self._lock:
             resp = self.transport.transact(Opcode.CAN_SHUTTLE, req, timeout_s=timeout_s)
-            status, rx_frames = decode_can_shuttle_response(
-                resp, bus_idx=bus_idx, timestamp_s=self._wall_clock()
-            )
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
+            status, raw_rx_frames = decode_can_shuttle_response(resp, bus_idx=bus_idx)
             self.last_fifo_status = status
+            self._has_fifo_status = True
             buffered = self.transport.drain_can_rx(bus_idx)
+            if buffered:
+                self._can_ts_pacer.observe_frames(bus_idx, buffered)
+            bus_cfg = self.config.can_bus(bus_idx)
+            bitrate = bus_cfg.bitrate if bus_cfg.enabled else 500_000
+            rx_frames = self._can_ts_pacer.stamp_batch(
+                bus_idx,
+                raw_rx_frames,
+                bitrate=bitrate,
+                now_mono=now_mono,
+                now_wall=now_wall,
+            )
             return status, buffered + rx_frames
 
     def send_can_frames(
@@ -442,6 +572,16 @@ class Sm2Device:
             raise Sm2InvalidParameterError(
                 f"invalid ISO-TP mode {mode!r}; expected 'j2534_hw_fc' or 'sync_0b'"
             )
+        id_mask = 0x1FFFFFFF if is_extended_id else 0x7FF
+        extra_filters = [
+            CanFilter(
+                filter_type=CanFilterType.PASS,
+                mask_id=id_mask,
+                pattern_id=int(extra_id),
+                is_extended_id=is_extended_id,
+            )
+            for extra_id in extra_pass_ids
+        ]
         if mode == "sync_0b":
             if n_bs_ms < 1 or n_cr_ms < 1:
                 raise Sm2InvalidParameterError(
@@ -454,23 +594,15 @@ class Sm2Device:
                     f"sync_0b ISO-TP mode (opcode 0x0B) only supports CAN0 (bus_idx=0), "
                     f"got bus_idx={sync_bus} for pins={pins}"
                 )
-            sync_filters: list[CanFilter] = [
+            sync_filters = [
                 CanFilter(
                     filter_type=CanFilterType.PASS,
-                    mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
+                    mask_id=id_mask,
                     pattern_id=rx_id,
                     is_extended_id=is_extended_id,
-                )
+                ),
+                *extra_filters,
             ]
-            sync_filters.extend(
-                CanFilter(
-                    filter_type=CanFilterType.PASS,
-                    mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
-                    pattern_id=int(extra_id),
-                    is_extended_id=is_extended_id,
-                )
-                for extra_id in extra_pass_ids
-            )
             resolved_bus = self.configure_can(
                 bitrate=bitrate,
                 pins=pins,
@@ -481,53 +613,31 @@ class Sm2Device:
                 rx_timeout_param=min(MAX_TIMING_MS, max(50, int(n_cr_ms))),
                 filters=sync_filters,
             )
-            return Sm2IsoTpChannel(
-                self,
-                bus_idx=resolved_bus,
-                tx_id=tx_id,
-                rx_id=rx_id,
-                is_extended_id=is_extended_id,
-                pad_frame=pad_frame,
-                pad_byte=pad_byte,
-                ext_addr=ext_addr,
-                mode="sync_0b",
-                n_cr_timeout_s=max(0.05, float(n_cr_ms) / 1000.0),
-                clock=self._clock,
-                sleep=self._sleep,
+        else:
+            filters = [
+                CanFilter.flow_control(
+                    rx_id=rx_id,
+                    tx_id=tx_id,
+                    is_extended_id=is_extended_id,
+                    pad_frame=pad_frame,
+                    pad_byte=pad_byte,
+                    rx_bs=rx_bs,
+                    rx_stmin=rx_stmin,
+                    ext_addr=ext_addr,
+                    n_bs_ms=n_bs_ms,
+                    n_cr_ms=n_cr_ms,
+                    wft_max=wft_max,
+                ),
+                *extra_filters,
+            ]
+            resolved_bus = self.configure_can(
+                bitrate=bitrate,
+                pins=pins,
+                bus_idx=bus_idx,
+                termination_120_ohm=termination_120_ohm,
+                mode=2,
+                filters=filters,
             )
-
-        filters: list[CanFilter] = [
-            CanFilter.flow_control(
-                rx_id=rx_id,
-                tx_id=tx_id,
-                is_extended_id=is_extended_id,
-                pad_frame=pad_frame,
-                pad_byte=pad_byte,
-                rx_bs=rx_bs,
-                rx_stmin=rx_stmin,
-                ext_addr=ext_addr,
-                n_bs_ms=n_bs_ms,
-                n_cr_ms=n_cr_ms,
-                wft_max=wft_max,
-            )
-        ]
-        filters.extend(
-            CanFilter(
-                filter_type=CanFilterType.PASS,
-                mask_id=0x1FFFFFFF if is_extended_id else 0x7FF,
-                pattern_id=int(extra_id),
-                is_extended_id=is_extended_id,
-            )
-            for extra_id in extra_pass_ids
-        )
-        resolved_bus = self.configure_can(
-            bitrate=bitrate,
-            pins=pins,
-            bus_idx=bus_idx,
-            termination_120_ohm=termination_120_ohm,
-            mode=2,
-            filters=filters,
-        )
         return Sm2IsoTpChannel(
             self,
             bus_idx=resolved_bus,
@@ -537,7 +647,7 @@ class Sm2Device:
             pad_frame=pad_frame,
             pad_byte=pad_byte,
             ext_addr=ext_addr,
-            mode="j2534_hw_fc",
+            mode=mode,
             n_cr_timeout_s=max(0.05, float(n_cr_ms) / 1000.0),
             clock=self._clock,
             sleep=self._sleep,
@@ -618,6 +728,7 @@ class Sm2Device:
             resp = self.transport.transact(Opcode.SUART_SHUTTLE, req, timeout_s=timeout_s)
             status, words = decode_suart_shuttle_response(resp)
             self.last_fifo_status = status
+            self._has_fifo_status = True
             buffered = self.transport.drain_suart_rx()
             return status, buffered + words
 

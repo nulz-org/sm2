@@ -1,6 +1,6 @@
 """Native macOS / user-space Python driver for Scanmatik 2 / 2 Pro (SM2 Pro)."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 from nulz_sm2.can_bus import Sm2CanBus
 from nulz_sm2.channels import Sm2IsoTpChannel, Sm2KLineChannel
@@ -37,6 +37,7 @@ from nulz_sm2.errors import (
     Sm2ProtocolError,
     Sm2StatusError,
     Sm2TimeoutError,
+    Sm2UsbIoError,
     SmStatus,
     raise_for_status,
 )
@@ -97,6 +98,11 @@ from nulz_sm2.protocol import (
     encode_wire_can_id,
     parse_async_events,
 )
+from nulz_sm2.stream import (
+    CanBatchTimestampPacer,
+    Sm2CanStream,
+    Sm2CanStreamStats,
+)
 from nulz_sm2.transport import (
     DEFAULT_EP_IN,
     DEFAULT_EP_OUT,
@@ -131,6 +137,7 @@ __all__ = [
     "AdapterConfig",
     "AsyncEventType",
     "AsyncEvents",
+    "CanBatchTimestampPacer",
     "CanBusConfig",
     "CanFilter",
     "CanFilterType",
@@ -152,6 +159,8 @@ __all__ = [
     "PwmConfig",
     "Sm2CanBus",
     "Sm2CanFrame",
+    "Sm2CanStream",
+    "Sm2CanStreamStats",
     "Sm2Device",
     "Sm2DisconnectedError",
     "Sm2Error",
@@ -162,6 +171,7 @@ __all__ = [
     "Sm2StatusError",
     "Sm2TimeoutError",
     "Sm2Transport",
+    "Sm2UsbIoError",
     "Sm2UsbTransport",
     "SmStatus",
     "SuartConfig",

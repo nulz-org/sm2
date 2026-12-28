@@ -61,6 +61,23 @@ class Sm2DisconnectedError(Sm2Error):
     """Raised when the SM2 Pro USB device is missing, unplugged, or powered off."""
 
 
+class Sm2UsbIoError(Sm2Error):
+    """Raised on USB bulk I/O or pipe-stall errors (for example, Errno 5 EIO or EPIPE)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        errno: int | None = None,
+        backend_error_code: int | None = None,
+        recovered: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.errno = errno
+        self.backend_error_code = backend_error_code
+        self.recovered = bool(recovered)
+
+
 class Sm2StatusError(Sm2Error):
     """Raised when the adapter returns a non-zero ``SMSTATUS`` code."""
 

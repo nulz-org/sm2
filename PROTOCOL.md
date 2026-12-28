@@ -323,7 +323,7 @@ Transfers a batch of TX CAN frames to one controller and fetches queued RX frame
 
 > **TX FIFO backpressure & loopback:** `canN_tx_free_blocks` in the 20-byte FIFO status counts free **16-byte blocks** (`sm2lib_138` rejects any `0x1C` batch whose total block count exceeds `canN_tx_free_blocks` or `(MAX_PAYLOAD_SIZE - 3) // 16 = 256`). The adapter does **not** echo transmitted CAN frames back on `0x1C`; J2534 `LOOPBACK` (`TX_MSG_TYPE`) is synthesized on the host (`FUN_10033c00` / `FUN_10033ae0`).
 
-> **Timestamps:** The SM2 / SM2 Pro wire protocol does not carry hardware timestamps in `0x1C`, `0x1D`, or `0xFE` records. The vendor J2534 driver assigns host timestamps (`timeGetTime() * 1000` in microseconds) when enqueuing received messages.
+> **Timestamps:** The SM2 / SM2 Pro wire protocol does not carry hardware timestamps in `0x1C`, `0x1D`, or `0xFE` records. The vendor J2534 driver assigns host timestamps (`timeGetTime() * 1000` in microseconds) when enqueuing received messages. `nulz-sm2` anchors wall-clock timestamps to `time.monotonic()` once (avoiding NTP jumps) and paces multi-frame `0x1C` batches monotonically across their `(prev_poll, now]` USB poll window while preserving genuine bus silences observed across empty polls.
 
 ### `0x0A` -- Legacy Classic CAN Exchange
 
