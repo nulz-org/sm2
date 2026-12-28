@@ -1,6 +1,6 @@
 """Native macOS / user-space Python driver for Scanmatik 2 / 2 Pro (SM2 Pro)."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 from nulz_sm2.can_bus import Sm2CanBus
 from nulz_sm2.channels import Sm2IsoTpChannel, Sm2KLineChannel
