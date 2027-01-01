@@ -450,7 +450,7 @@ This specification was derived from static reverse engineering of `smndis.sys` (
 - **CAN-FD ISO-TP TX:** `Sm2IsoTpChannel` supports ISO 15765-2:2016 CAN-FD SF and 32-bit FF decoding on RX, while TX segmentation currently emits classic 8-byte ISO-TP frames (up to 4095 bytes).
 - **Synchronous `0x0B` edge cases:** Functional addressing (`primary_tx_id != tx_id`) and MCU-side `NRC 0x78` handling inside `0x0B`.
 - **`0x83` extended tail (`0x12..0x41`):** Three 16-byte blocks (absent in 18-byte SM2 Pro `0x1070` replies) are preserved in `DeviceInfo.raw_payload` without field-level decoding.
-- **Rare `SMSTATUS` codes:** Codes outside the explicit `sm2lib.dll` / `smj2534.dll` mappings (`0x11..0x15`, `0x17`, `0x19`, `0x1B..0x20`, `>0x21`) are surfaced as raw integer codes in `Sm2StatusError`.
+- **Rare `SMSTATUS` codes:** Codes outside the explicit `sm2lib.dll` / `smj2534.dll` mappings (`0x11..0x15`, `0x19`, `0x1B..0x20`, `>0x21`) are surfaced as raw integer codes in `Sm2StatusError` (`0x17` raises `Sm2DisconnectedError`).
 
 ### Intentionally Out of Scope
 

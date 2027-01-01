@@ -6,7 +6,7 @@ Protocol specification: [`PROTOCOL.md`](PROTOCOL.md).
 
 ## Capabilities
 
-- **User-space USB transport (`nulz_sm2.transport`):** direct `libusb` Bulk OUT/IN transport (`VID 0x20A2`, `PID 0x0001`), automatic bulk endpoint and `wMaxPacketSize` discovery, `0x86` echo sync with bounded pipe recovery (`clear_halt` + stale IN flush + echo retry on transient `Errno 5` / `EPIPE` errors), single-transfer `0x1C` Bulk IN reads with reusable buffers, and `0xFD`/`0xFC`/`0xFE` async event handling. Note: SM2 Pro requires external 12V power on OBD pin 16 to boot its application firmware.
+- **User-space USB transport (`nulz_sm2.transport`):** direct `libusb` Bulk OUT/IN transport (`VID 0x20A2`, `PID 0x0001`), automatic bulk endpoint and `wMaxPacketSize` discovery, `0x86` echo sync with open-time endpoint halt clearing, stale Bulk IN flush, and bounded USB device reset on sync failure (with fail-closed re-lookup by physical port/serial), runtime pipe recovery (`clear_halt` + stale IN flush + echo retry on transient `EIO`/`EPIPE`/`EINTR` errors and timeouts, escalating to `Sm2DisconnectedError`), single-transfer `0x1C` Bulk IN reads with reusable buffers, and `0xFD`/`0xFC`/`0xFE` async event handling. Note: SM2 Pro requires external 12V power on OBD pin 16 to boot its application firmware.
 - **Raw CAN / CAN-FD, streaming shuttle, and `python-can` plugin (`nulz_sm2.stream`, `nulz_sm2.can_bus`):** streaming CAN and CAN-FD via `0x1C` (`CAN_SHUTTLE_J2534`), dedicated background full-duplex `Sm2CanStream` worker (`Sm2Device.open_can_stream()`) coalescing TX and RX shuttles with monotonic sub-batch host timestamping (`CanBatchTimestampPacer`), hardware acceptance filters (`PASS`/`BLOCK`), pin multiplexer routing (`6/14`, `3/11`, `13/12`, `12/13`, SW-CAN pin `1`), optional internal 120-ohm termination on pins `6/14`, and registered `python-can` interface entry point (`interface="sm2"`).
 - **Hardware ISO-TP (`nulz_sm2.device`, `nulz_sm2.channels`):**
   - **MCU Flow-Control offload (`j2534_hw_fc`):** installs a 59-byte `filter_type=2` Flow Control rule in `0x50`–`0x52` so the SM2 Pro MCU handles real-time `30 BS STmin` turnarounds and CF pacing while the host handles SF/FF/CF PDU framing and `NRC 0x78` `ResponsePending`.
@@ -56,7 +56,7 @@ with Sm2Device.open() as sm2:
     info = sm2.get_device_info()
     print(f"SM2 serial={info.serial_number} hw={info.hw_type.name} VBATT={sm2.read_vbatt():.2f}V")
 
-    # Hardware ISO-TP on OBD pins 6/14 (or 3/11 via bus=1, pins=(3, 11))
+    # Hardware ISO-TP on OBD pins 6/14 (or 3/11 via bus_idx=1, pins=(3, 11))
     isotp = sm2.open_isotp(tx_id=0x7E0, rx_id=0x7E8, bitrate=500_000, pins=(6, 14))
     resp = isotp.request(b"\x21\x10")
 
