@@ -79,6 +79,10 @@ nulz-sm2 vbatt
 nulz-sm2 can-dump --bitrate 500000 --pins 6,14 --listen-only --duration 5
 ```
 
+## Support
+
+`nulz-sm2` is developed and maintained independently. If it helps your project, you can support ongoing development at [nulz.org/support](https://nulz.org/support/?from=sm2).
+
 ## License
 
 MIT License -- see [`LICENSE`](LICENSE).
