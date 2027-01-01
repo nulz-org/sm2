@@ -5,6 +5,11 @@ All notable changes to `nulz-sm2` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2027-01-02
+
+### Fixed
+- `Sm2UsbTransport` open-time `0x86` sync ping now runs a bounded recovery sequence on failure: clears Bulk OUT/IN halts, drains stale unread Bulk IN bytes, and escalates once to a USB device reset (with interface re-claim and fail-closed physical-port re-enumeration) before failing out and cleanly releasing USB resources.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
@@ -47,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - K-Line / SUART support (`ISO9141`, `ISO14230`, 5-baud init, fast init, `0x1D` streaming shuttle).
 - Battery voltage (`READ_VBATT`), programming voltage (`5..24V`, `SHORT_TO_GROUND`, `VOLTAGE_OFF`), and `nulz-sm2` diagnostic CLI.
 
+[0.2.1]: https://github.com/nulz-org/sm2/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/nulz-org/sm2/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/nulz-org/sm2/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/nulz-org/sm2/compare/v0.1.0...v0.1.1
